@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+*.so
+
+# Build artifacts
+build/
+dist/
+
+# Model weights / pretrained
+pretrained
+*.pth
+*.pt
+*.onnx
+
+# Results / logs
+results/
+matplotlib-*/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store

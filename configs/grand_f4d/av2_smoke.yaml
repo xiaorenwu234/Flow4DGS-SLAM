@@ -1,0 +1,8 @@
+# Full-matrix smoke: AV2 first 15 frames under the GT-Pose protocol (first
+# end-to-end AV2 run with FLOW4D_GT_POSE=1; official full-res inputs, no
+# input-scale knobs on portrait 776x1024).
+inherit_from: configs/grand_f4d/av2_00a6ffc1_tum.yaml
+Dataset:
+  Calibration:
+    start: 0
+    end: 15

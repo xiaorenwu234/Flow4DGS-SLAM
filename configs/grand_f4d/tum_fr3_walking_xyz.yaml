@@ -1,0 +1,30 @@
+inherit_from: configs/rgbd/tum/config.yaml
+Dataset:
+  dataset_path: /home/xht/video-model/flowgs/data/tum_fr3_walking_xyz
+  bound:
+  - - -8.0
+    - -8.5
+    - -7.0
+  - - 8.5
+    - 8.5
+    - 8.0
+  Calibration:
+    fx: 535.4
+    fy: 539.2
+    cx: 320.1
+    cy: 247.6
+    k1: 0.0
+    k2: 0.0
+    p1: 0.0
+    p2: 0.0
+    k3: 0.0
+    distorted: false
+    width: 640
+    height: 480
+    depth_scale: 5000.0
+  pcd_downsample_init: 128
+  pcd_downsample: 512
+  seg_chair: true
+Training:
+  single_thread: true
+  window_size: 6

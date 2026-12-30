@@ -1,0 +1,7 @@
+# GT-Pose protocol regression smoke: balloon2 first 10 frames, run with ALL
+# GT env gates UNSET to confirm the official tracking path is unchanged.
+inherit_from: configs/grand_f4d/rgbd_bonn_balloon2.yaml
+Dataset:
+  Calibration:
+    start: 0
+    end: 10

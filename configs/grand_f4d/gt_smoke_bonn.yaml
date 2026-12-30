@@ -1,0 +1,7 @@
+# GT-Pose protocol smoke: balloon2 first 30 frames (Calibration.start/end are
+# consumed by MonocularDataset and slice the TUMParser frame list).
+inherit_from: configs/grand_f4d/rgbd_bonn_balloon2.yaml
+Dataset:
+  Calibration:
+    start: 0
+    end: 30

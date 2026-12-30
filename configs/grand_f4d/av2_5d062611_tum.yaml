@@ -1,0 +1,26 @@
+inherit_from: configs/rgbd/bonn/config.yaml
+Dataset:
+  dataset_path: /home/xht/video-model/flowgs/data/av2_5d062611_tum
+  bound:
+  - - 1252.757202
+    - 155.244705
+    - 10.084059
+  - - 1264.519653
+    - 170.30809
+    - 20.208499
+  Calibration:
+    fx: 891.8952817338769
+    fy: 890.7459321440138
+    cx: 388.25402533865775
+    cy: 511.4680036561487
+    k1: 0.0
+    k2: 0.0
+    p1: 0.0
+    p2: 0.0
+    k3: 0.0
+    distorted: false
+    width: 776
+    height: 1024
+    depth_scale: 100.0
+Training:
+  single_thread: true

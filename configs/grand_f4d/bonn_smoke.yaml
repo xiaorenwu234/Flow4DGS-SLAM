@@ -1,0 +1,28 @@
+inherit_from: configs/rgbd/bonn/config.yaml
+Dataset:
+  dataset_path: /tmp/f4d_smoke/bonn_smoke
+  bound:
+  - - -8.0
+    - -8.5
+    - -7.0
+  - - 8.5
+    - 8.5
+    - 8.0
+  Calibration:
+    fx: 542.822841
+    fy: 542.57687
+    cx: 315.59352
+    cy: 237.756098
+    k1: 0.039903
+    k2: -0.099343
+    p1: -0.00073
+    p2: -0.000144
+    k3: 0.0
+    distorted: true
+    width: 640
+    height: 480
+    depth_scale: 5000.0
+Training:
+  single_thread: true
+  dystart: 43
+  mask_loss: 0

@@ -1,0 +1,1364 @@
+import time
+import math
+
+import numpy as np
+import torch
+import torch.multiprocessing as mp
+
+from gaussian_splatting.gaussian_renderer import render, get_dynamic_mask, render_flow
+from gaussian_splatting.utils.graphics_utils import getProjectionMatrix2, getWorld2View2
+from gui import gui_utils
+from utils.camera_utils import Camera
+from utils.eval_utils import eval_ate, save_gaussians
+from utils.logging_utils import Log
+from utils.multiprocessing_utils import clone_obj
+from utils.pose_utils import update_pose
+from utils.slam_utils import get_loss_tracking, get_median_depth, get_loss_network, pearson_loss
+from gaussian_splatting.utils.loss_utils import l1_loss, ssim
+import os
+import gc
+import json
+import atexit
+import matplotlib.pyplot as plt
+import random
+from utils.slam_backend import segment_motion_parametric, fit_twist_weighted, pixels_to_flow_units, flow_to_pixels
+import torch.nn.functional as F
+from utils.pose_utils import SE3_exp, scale_se3_step, SO3_exp, so3_log
+
+
+def flow_to_pixels(flow_norm, H, W, mode='grid'):
+    if mode == 'pixel':
+        return flow_norm
+    if mode == 'grid':
+        sx, sy = (W - 1) / 2.0, (H - 1) / 2.0
+    elif mode == 'ratio':
+        sx, sy = float(W), float(H)
+    else:
+        raise ValueError("flow_mode must be 'grid' | 'ratio' | 'pixel'")
+    scale = torch.tensor([sx, sy], device=flow_norm.device, dtype=flow_norm.dtype)[:, None, None]
+    return flow_norm * scale
+
+def build_interaction_matrix(depth, K):
+    H, W = depth.shape
+    fx, fy, cx, cy = K[0,0], K[1,1], K[0,2], K[1,2]
+    y, x = torch.meshgrid(torch.arange(H, device=depth.device, dtype=depth.dtype),
+                          torch.arange(W, device=depth.device, dtype=depth.dtype), indexing='ij')
+    u, v = x, y
+    Z = depth.clamp_min(1e-6)
+    du_dt = torch.stack([-fx/Z, torch.zeros_like(Z), (u-cx)/Z], dim=-1)
+    dv_dt = torch.stack([ torch.zeros_like(Z), -fy/Z, (v-cy)/Z], dim=-1)
+    du_dw = torch.stack([ (u-cx)*(v-cy)/fy, -(fx + (u-cx)*(u-cx)/fx), (v-cy) ], dim=-1)
+    dv_dw = torch.stack([ (fy + (v-cy)*(v-cy)/fy), -(u-cx)*(v-cy)/fx, -(u-cx) ], dim=-1)
+    L_top = torch.cat([du_dt, du_dw], dim=-1)
+    L_bot = torch.cat([dv_dt, dv_dw], dim=-1)
+    L = torch.stack([L_top, L_bot], dim=2).reshape(-1, 6)  # [2HW,6]
+    return L
+
+def predict_rigid_flow_px(depth, K, xi):
+    H, W = depth.shape
+    L = build_interaction_matrix(depth, K)                # [2HW,6]
+    fhat = (L @ xi).reshape(H, W, 2).permute(2,0,1)       # [2,H,W] in pixels
+    return fhat
+
+def robust_median_residual(flow_meas_px, rigid_flow_px, valid_mask):
+    """Median L2 residual over valid pixels."""
+    resid = (flow_meas_px - rigid_flow_px).pow(2).sum(0).sqrt()
+    rv = resid[valid_mask]
+    if rv.numel() == 0:
+        return torch.tensor(float('inf'), device=flow_meas_px.device)
+    return rv.median()
+
+def warp_mask_from_tminus1(flow_t_to_tm1, mask_tm1, mode='bilinear', padding_mode='zeros'):
+    """
+    Backward-warp mask at t-1 into frame t using flow from t -> t-1.
+
+    Args:
+        flow_t_to_tm1: Tensor of shape [H, W, 2] or [B, H, W, 2], pixel units (u,v).
+                       u is x-displacement (cols), v is y-displacement (rows).
+        mask_tm1:     Tensor of shape [H, W], [1, H, W], or [B, 1, H, W].
+                      Values will be sampled from this (e.g., {0,1} motion mask at t-1).
+        mode:         'bilinear' (default) or 'nearest' for sampling.
+        padding_mode: 'zeros' | 'border' | 'reflection' (what to do when sampling outside).
+    Returns:
+        mask_t: Tensor of shape [H, W] (if inputs unbatched) or [B, 1, H, W] (if batched).
+    """
+    # --- Normalize to batched shapes ---
+    batched = flow_t_to_tm1.dim() == 4
+    if not batched:
+        flow = flow_t_to_tm1.unsqueeze(0)       # [1,H,W,2]
+    else:
+        flow = flow_t_to_tm1                     # [B,H,W,2]
+
+    if mask_tm1.dim() == 2:
+        mask = mask_tm1.unsqueeze(0).unsqueeze(0)  # [1,1,H,W]
+    elif mask_tm1.dim() == 3:  # [1,H,W] -> [1,1,H,W]
+        mask = mask_tm1.unsqueeze(0) if mask_tm1.size(0) != 1 else mask_tm1.unsqueeze(1)
+        if mask.dim() != 4:
+            mask = mask_tm1.unsqueeze(0)
+    else:
+        mask = mask_tm1  # assume [B,1,H,W]
+
+    B, H, W = flow.size(0), flow.size(1), flow.size(2)
+    device = flow.device
+    dtype = flow.dtype
+
+    # --- Build base grid in normalized coords [-1,1] ---
+    # grid_sample expects grid[..., 0] = x in [-1,1], grid[..., 1] = y in [-1,1]
+    yy, xx = torch.meshgrid(
+        torch.arange(H, device=device, dtype=dtype),
+        torch.arange(W, device=device, dtype=dtype),
+        indexing='ij'
+    )
+    base_x = (xx / (W - 1)) * 2 - 1  # [H,W]
+    base_y = (yy / (H - 1)) * 2 - 1  # [H,W]
+    base_grid = torch.stack([base_x, base_y], dim=-1).unsqueeze(0).expand(B, H, W, 2)  # [B,H,W,2]
+
+    # --- Convert pixel flow to normalized offsets and add to base grid ---
+    # flow[...,0] = u (x), flow[...,1] = v (y) in pixels
+    norm_flow = torch.empty_like(flow)
+    norm_flow[..., 0] = flow[..., 0] * (2.0 / max(W - 1, 1))
+    norm_flow[..., 1] = flow[..., 1] * (2.0 / max(H - 1, 1))
+    grid = base_grid + norm_flow  # sampling locations in frame t-1 for each pixel in frame t
+
+    # Ensure mask has batch & channel
+    if mask.dim() == 3:  # [B,H,W] -> [B,1,H,W]
+        mask = mask.unsqueeze(1)
+    if mask.size(0) != B:
+        # If a single mask is provided but multiple flows, broadcast it
+        if mask.size(0) == 1:
+            mask = mask.expand(B, -1, -1, -1)
+        else:
+            raise ValueError("Batch size of mask and flow must match, or mask batch must be 1.")
+
+    # --- Sample: this performs the backward warp ---
+    mask_t = F.grid_sample(
+        mask, grid, mode=mode, align_corners=True, padding_mode=padding_mode
+    )  # [B,1,H,W]
+
+    # Squeeze if inputs were unbatched
+    if not batched:
+        return mask_t[0, 0]  # [H,W]
+    return mask_t  # [B,1,H,W]
+
+def _skew(omega):
+    wx, wy, wz = omega[...,0], omega[...,1], omega[...,2]
+    O = torch.zeros((*omega.shape[:-1], 3, 3), device=omega.device, dtype=omega.dtype)
+    O[..., 0,1] = -wz; O[..., 0,2] =  wy
+    O[..., 1,0] =  wz; O[..., 1,2] = -wx
+    O[..., 2,0] = -wy; O[..., 2,1] =  wx
+    return O
+
+
+
+
+def vis_render_process(gaussians, pipeline_params, background, viewpoint, cur_frame_idx, save_dir, out_dir="track", mask=None):
+    with torch.no_grad():
+        render_pkg = render(
+            viewpoint, gaussians, pipeline_params, background, mask=mask)
+        viz_im = torch.clip(render_pkg["render"].permute(1, 2, 0).detach().cpu(), 0, 1)
+        
+        fig, ax = plt.subplots(figsize=(8, 8))  # the size of the figure
+        cax = ax.imshow(viz_im)
+        ax.axis('off')
+        # save the figure
+        os.makedirs(save_dir, exist_ok=True)
+        process_dir = os.path.join(save_dir, out_dir)
+        os.makedirs(process_dir, exist_ok=True)
+        save_path = os.path.join(process_dir, f"{cur_frame_idx}.png")
+        plt.savefig(save_path, bbox_inches='tight', pad_inches=0, dpi=300)
+        plt.close()
+        return
+        
+
+        
+
+class FrontEnd(mp.Process):
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        self.background = None
+        self.pipeline_params = None
+        self.frontend_queue = None
+        self.backend_queue = None
+        self.q_main2vis = None
+        self.q_vis2main = None
+
+        self.initialized = False
+        self.kf_indices = []
+        self.monocular = config["Training"]["monocular"]
+        self.iteration_count = 0
+        self.occ_aware_visibility = {}
+        self.current_window = []
+
+        self.reset = True
+        self.requested_init = False
+        self.requested_keyframe = 0
+        self.use_every_n_frames = 1
+
+        self.gaussians = None
+        self.cameras = dict()
+        self.device = "cuda:0"
+        self.pause = False
+        self.dynamic_model = config["model_params"].get("dynamic_model", False)
+        self.insertion = config["model_params"].get("insertion", False)
+        self.flow_mask = config["model_params"].get("flow_mask", False)
+        self.flow_cam = config["model_params"].get("flow_cam", False)
+        self.flow_cam_thres = config["model_params"].get("flow_cam_thres", 5.0)
+        self.flow_cam_maxt = config["model_params"].get("flow_cam_maxt", 0.01)
+        self.flow_cam_maxr = config["model_params"].get("flow_cam_maxr", 0.1)
+
+        self.dynamic_objects = 0
+
+        # innovation-2 proxy: accumulate mask IoU vs GT motion_mask (BONN) and
+        # dump to FLOW4D_EXPORT_DIR at process exit (eval_run reads it).
+        self._seg_em_inter = 0
+        self._seg_em_union = 0
+        self._seg_em_n = 0
+        self._temporal_logodds = None  # Direction-1: persistent dynamic belief
+        self._prev_dyn_mask = None  # Innovation B: prev frame dynamic silhouette
+        if os.environ.get("FLOW4D_SEG_EM", "0") != "0":
+            atexit.register(self._dump_seg_em_iou)
+
+    def _seg_em_mask(self, viewpoint, rp=None):
+        """Innovation-2 proxy (FLOW4D_SEG_EM=1): soft dynamic mask from the
+        static-map render residual, replacing YOLO prior + 30-iter IRLS
+        (segment_motion_parametric). p_stat=sigmoid((tau-E)/scale); box
+        smoothing (9x9 avg-pool) as the lightweight spatial regularizer.
+        rp: optional precomputed static render (same call form) to reuse --
+        in the GT path the tail render is identical, so no extra render.
+        Returns (dynamic_bool_mask, residual E, p_stat)."""
+        if rp is None:
+            with torch.no_grad():
+                rp = render(viewpoint, self.gaussians, self.pipeline_params,
+                            self.background, dynamic=False, dx=None, ds=None, dr=None)
+        gt = viewpoint.original_image.cuda()
+        gt_d = torch.from_numpy(viewpoint.depth).cuda().squeeze().float()
+        valid_d = (gt_d > 0.01) & (rp["opacity"].squeeze() > 0.5)
+        E_d = (rp["depth"].squeeze() - gt_d).abs().clamp(max=1.0)
+        tau = float(os.environ.get("FLOW4D_SEG_EM_TAU", "0.08"))
+        # 大改2-P1: Adaptive tau decay — early frames use high threshold
+        # to prevent mass misclassification before map converges.
+        if int(os.environ.get("FLOW4D_ADAPTIVE_TAU", "0")) >= 1:
+            tau_max = float(os.environ.get("FLOW4D_TAU_MAX", "0.35"))
+            decay_k = float(os.environ.get("FLOW4D_TAU_DECAY", "8.0"))
+            n_kf = len(self.kf_indices)
+            tau = tau + (tau_max - tau) * math.exp(-n_kf / decay_k)
+        scale = float(os.environ.get("FLOW4D_SEG_EM_SCALE", "0.03"))
+        # Phase-2 full EM (FLOW4D_SEG_EM=2): alternate E-step (soft mask from
+        # residual) and M-step (closed-form weighted exposure fit on confident
+        # static pixels), 3 rounds; mode 1 = single E-step (Phase-1 proxy).
+        n_em = 3 if int(os.environ.get("FLOW4D_SEG_EM", "0")) >= 2 else 1
+        s_exp, o_exp = 1.0, 0.0
+        for em_it in range(n_em):
+            render_corr = s_exp * rp["render"] + o_exp
+            E = (render_corr - gt).abs().mean(dim=0)
+            E = E + 0.1 * torch.where(valid_d, E_d, torch.zeros_like(E_d))
+            p_stat = torch.sigmoid((tau - E) / scale)
+            if em_it < n_em - 1:
+                ws = (p_stat > 0.9).float()
+                x = rp["render"].mean(dim=0)
+                y = gt.mean(dim=0)
+                sw = ws.sum().clamp_min(1.0)
+                sx = (ws * x).sum(); sy = (ws * y).sum()
+                sx2 = (ws * x * x).sum(); sxy = (ws * x * y).sum()
+                denom = (sw * sx2 - sx * sx).clamp_min(1e-6)
+                s_exp = float(((sw * sxy - sx * sy) / denom).clamp(0.7, 1.4))
+                o_exp = float(((sy - s_exp * sx) / sw).clamp(-0.2, 0.2))
+        dyn = (p_stat < 0.5).float()
+        dyn = F.avg_pool2d(dyn[None, None], 9, stride=1, padding=4)[0, 0]
+        # Innovation A: epistemic opacity gate — unmapped regions (opacity<0.8)
+        # have huge RGB residual vs white background but are NOT dynamic.
+        # Force static birth; deferred promotion handles true motion later.
+        if int(os.environ.get("FLOW4D_OPACITY_GATE", "0")) >= 1:
+            _opa = rp["opacity"].squeeze()
+            _unmapped = (_opa < 0.8)
+            dyn = dyn * (~_unmapped).float()
+            p_stat = torch.where(_unmapped, torch.ones_like(p_stat), p_stat)
+        return dyn > 0.5, E, p_stat
+
+    def _seg_em_iou_update(self, viewpoint):
+        d = os.environ.get("FLOW4D_FLOW_REGION_MASK_DIR", "")
+        if not d:
+            return
+        fp = os.path.join(d, f"{viewpoint.uid:06d}.npy")
+        if not os.path.isfile(fp):
+            return
+        gt_dyn = torch.from_numpy(np.load(fp) > 0).to(viewpoint.motion_mask.device)
+        pred_dyn = ~viewpoint.motion_mask
+        if gt_dyn.shape != pred_dyn.shape:
+            gt_dyn = F.interpolate(gt_dyn[None, None].float(),
+                                   size=pred_dyn.shape, mode='nearest')[0, 0].bool()
+        self._seg_em_inter += int((gt_dyn & pred_dyn).sum())
+        self._seg_em_union += int((gt_dyn | pred_dyn).sum())
+        self._seg_em_n += 1
+
+    def _dump_seg_em_iou(self):
+        if not self._seg_em_n:
+            return
+        out_dir = os.environ.get("FLOW4D_EXPORT_DIR", "")
+        if not out_dir:
+            return
+        os.makedirs(out_dir, exist_ok=True)
+        with open(os.path.join(out_dir, "seg_em_iou.json"), "w") as f:
+            json.dump(dict(mask_iou=self._seg_em_inter / max(1, self._seg_em_union),
+                           n_frames=self._seg_em_n,
+                           inter=self._seg_em_inter, union=self._seg_em_union), f)
+
+    def set_hyperparams(self):
+        self.save_dir = self.config["Results"]["save_dir"]
+        self.save_results = self.config["Results"]["save_results"]
+        self.save_trj = self.config["Results"]["save_trj"]
+        self.save_trj_kf_intv = self.config["Results"]["save_trj_kf_intv"]
+
+        self.tracking_itr_num = self.config["Training"]["tracking_itr_num"]
+        self.kf_interval = self.config["Training"]["kf_interval"]
+        # Plan B: sparse keyframes via env override
+        if os.environ.get("FLOW4D_KF_INTERVAL", ""):
+            self.kf_interval = int(os.environ["FLOW4D_KF_INTERVAL"])
+        self.window_size = self.config["Training"]["window_size"]
+        self.single_thread = self.config["Training"]["single_thread"]
+
+    def add_new_keyframe(self, cur_frame_idx, depth=None, opacity=None, init=False):
+        rgb_boundary_threshold = self.config["Training"]["rgb_boundary_threshold"]
+        self.kf_indices.append(cur_frame_idx)
+        viewpoint = self.cameras[cur_frame_idx]
+        gt_img = viewpoint.original_image.cuda()
+        valid_rgb = (gt_img.sum(dim=0) > rgb_boundary_threshold)[None]
+        if self.monocular:
+            if depth is None:
+                initial_depth = 2 * torch.ones(1, gt_img.shape[1], gt_img.shape[2])
+                initial_depth += torch.randn_like(initial_depth) * 0.3
+            else:
+                depth = depth.detach().clone()
+                opacity = opacity.detach()
+                use_inv_depth = False
+                if use_inv_depth:
+                    inv_depth = 1.0 / depth
+                    inv_median_depth, inv_std, valid_mask = get_median_depth(
+                        inv_depth, opacity, mask=valid_rgb, return_std=True
+                    )
+                    invalid_depth_mask = torch.logical_or(
+                        inv_depth > inv_median_depth + inv_std,
+                        inv_depth < inv_median_depth - inv_std,
+                    )
+                    invalid_depth_mask = torch.logical_or(
+                        invalid_depth_mask, ~valid_mask
+                    )
+                    inv_depth[invalid_depth_mask] = inv_median_depth
+                    inv_initial_depth = inv_depth + torch.randn_like(
+                        inv_depth
+                    ) * torch.where(invalid_depth_mask, inv_std * 0.5, inv_std * 0.2)
+                    initial_depth = 1.0 / inv_initial_depth
+                else:
+                    median_depth, std, valid_mask = get_median_depth(
+                        depth, opacity, mask=valid_rgb, return_std=True
+                    )
+                    invalid_depth_mask = torch.logical_or(
+                        depth > median_depth + std, depth < median_depth - std
+                    )
+                    invalid_depth_mask = torch.logical_or(
+                        invalid_depth_mask, ~valid_mask
+                    )
+                    depth[invalid_depth_mask] = median_depth
+                    initial_depth = depth + torch.randn_like(depth) * torch.where(
+                        invalid_depth_mask, std * 0.5, std * 0.2
+                    )
+
+                initial_depth[~valid_rgb] = 0 
+            return initial_depth.cpu().numpy()[0]
+        
+        initial_depth = torch.from_numpy(viewpoint.depth).unsqueeze(0)
+        initial_depth[~valid_rgb.cpu()] = 0
+        if self.dynamic_model:
+            initial_depth = initial_depth.detach().clone()  
+            if (not self.insertion) or init:
+                initial_depth[0][~viewpoint.motion_mask.cpu().numpy()] = 0
+        return initial_depth[0].numpy()
+
+    def initialize(self, cur_frame_idx, viewpoint):
+        self.initialized = not self.monocular
+        self.kf_indices = []
+        self.iteration_count = 0
+        self.occ_aware_visibility = {}
+        self.current_window = []
+        # remove everything from the queues
+        while not self.backend_queue.empty():
+            self.backend_queue.get()
+
+        print('SETTING GT POSE DURING INITIALIZATION')
+
+        # Initialise the frame at the ground truth pose
+        viewpoint.update_RT(viewpoint.R_gt, viewpoint.T_gt)
+
+        self.kf_indices = []
+        depth_map = self.add_new_keyframe(cur_frame_idx, init=True)
+        self.request_init(cur_frame_idx, viewpoint, depth_map)
+        self.reset = False
+
+            
+
+    def _temporal_evidence_filter(self, viewpoint, flow_back, p_stat, raw_mask):
+        """Direction-1: Temporal Transport Evidence. Warp previous log-odds
+        belief via OFA backward flow, then Bayesian update with current
+        frame evidence. Only persistent multi-frame motion survives;
+        isolated highlights/noise decay automatically."""
+        H, W = p_stat.shape
+        device = p_stat.device
+        alpha = float(os.environ.get("FLOW4D_TEMPORAL_ALPHA", "2.0"))
+        decay = float(os.environ.get("FLOW4D_TEMPORAL_DECAY", "0.8"))
+        # current evidence: positive for dynamic, negative for static
+        evidence = alpha * (1.0 - 2.0 * p_stat)  # [H,W], +alpha if dyn, -alpha if stat
+        if self._temporal_logodds is not None and self._temporal_logodds.shape == (H, W):
+            # warp prev log-odds to current frame using backward flow
+            # flow_back: [H,W,2] ratio-normalized (px*2/[W,H])
+            yy, xx = torch.meshgrid(
+                torch.arange(H, device=device, dtype=torch.float32),
+                torch.arange(W, device=device, dtype=torch.float32), indexing='ij')
+            base_x = 2.0 * xx / (W - 1) - 1.0
+            base_y = 2.0 * yy / (H - 1) - 1.0
+            # backward flow tells where current pixel came from in prev
+            grid_x = base_x + flow_back[..., 0] * (W / (W - 1))
+            grid_y = base_y + flow_back[..., 1] * (H / (H - 1))
+            grid = torch.stack([grid_x, grid_y], dim=-1)[None]  # [1,H,W,2]
+            prev_lo = self._temporal_logodds[None, None]  # [1,1,H,W]
+            warped = F.grid_sample(prev_lo, grid, mode='bilinear',
+                                   padding_mode='zeros', align_corners=True)[0, 0]
+            # Bayesian log-odds update with decay
+            lo = decay * warped + evidence
+        else:
+            # first frame: initialize from current evidence
+            lo = evidence
+        # clamp for numerical stability
+        lo = lo.clamp(-6.0, 6.0)
+        self._temporal_logodds = lo.detach()
+        # final mask: sigmoid(lo) > 0.5 equivalent to lo > 0
+        # apply spatial smoothing (same 9x9 as EM)
+        dyn_prob = torch.sigmoid(lo)
+        dyn_smooth = F.avg_pool2d(dyn_prob[None, None], 9, stride=1, padding=4)[0, 0]
+        result = dyn_smooth > 0.5
+        # High-confidence bypass: pixels with very low p_stat (strong EM dynamic
+        # evidence) promote immediately, bypassing spatial smoothing dilution.
+        # Fixes fast/small objects (AV2 cars) that exit view before K-frame window.
+        if int(os.environ.get("FLOW4D_TEMPORAL_BYPASS", "0")) >= 1:
+            _hi_conf = (p_stat < 0.15)
+            result = result | _hi_conf
+        return result
+
+    def _static_proof_mask(self, viewpoint):
+        """大改1a: Geometric Static-Proof via multi-view sensor depth
+        reprojection. A pixel is 'static-proven' if its sensor depth is
+        geometrically consistent across >=2 historical keyframes AND
+        normalized color matches (immune to exposure/highlights).
+        Returns bool mask [H,W]: True = proven static (override dynamic)."""
+        if viewpoint.depth is None:
+            _h, _w = viewpoint.original_image.shape[1:]
+            return torch.zeros(_h, _w, dtype=torch.bool, device='cuda')
+        device = viewpoint.original_image.device
+        H, W = viewpoint.depth.shape[:2]
+        gt_d = torch.from_numpy(viewpoint.depth).cuda().squeeze().float()
+        K = viewpoint.intrinsic.cuda().float()
+        fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
+        # current pose (GT or estimated)
+        R_t = viewpoint.R.float().to(device)
+        T_t = viewpoint.T.float().to(device)
+        # pixel grid
+        vv, uu = torch.meshgrid(
+            torch.arange(H, device=device, dtype=torch.float32),
+            torch.arange(W, device=device, dtype=torch.float32), indexing='ij')
+        valid = (gt_d > 0.05) & (gt_d < 10.0)
+        # back-project current pixels to 3D camera coords
+        z = gt_d.clamp(min=0.01)
+        x_cam = (uu - cx) / fx * z
+        y_cam = (vv - cy) / fy * z
+        P_cam = torch.stack([x_cam, y_cam, z], dim=-1)  # [H,W,3]
+        # camera-to-world: P_world = R^T @ (P_cam - T)
+        P_world = (P_cam - T_t) @ R_t  # R_t is [3,3], broadcast over [H,W,3]
+        # reference keyframes: last 3 with valid depth (excluding current)
+        kf_refs = [i for i in self.kf_indices
+                   if i != viewpoint.uid and self.cameras[i].depth is not None][-3:]
+        if len(kf_refs) < 2:
+            return torch.zeros(H, W, dtype=torch.bool, device=device)
+        delta_z = float(os.environ.get("FLOW4D_PROOF_DZ", "0.06"))
+        ncc_thr = float(os.environ.get("FLOW4D_PROOF_NCC", "0.6"))
+        proof_count = torch.zeros(H, W, device=device)
+        gt_img = viewpoint.original_image.cuda().float()  # [3,H,W]
+        for kf_idx in kf_refs:
+            kf = self.cameras[kf_idx]
+            kf_d = torch.from_numpy(kf.depth).cuda().squeeze().float()
+            R_k = kf.R.float().to(device)
+            T_k = kf.T.float().to(device)
+            K_k = kf.intrinsic.cuda().float()
+            # world-to-kf-camera: P_k = R_k @ P_world + T_k
+            P_k = P_world @ R_k.T + T_k  # [H,W,3]
+            z_k = P_k[..., 2].clamp(min=0.01)
+            u_k = K_k[0, 0] * P_k[..., 0] / z_k + K_k[0, 2]
+            v_k = K_k[1, 1] * P_k[..., 1] / z_k + K_k[1, 2]
+            # normalized grid for sampling kf depth
+            gx = 2.0 * u_k / (W - 1) - 1.0
+            gy = 2.0 * v_k / (H - 1) - 1.0
+            grid = torch.stack([gx, gy], dim=-1)[None]  # [1,H,W,2]
+            kf_d_s = F.grid_sample(kf_d[None, None], grid, mode='nearest',
+                                   padding_mode='zeros', align_corners=True)[0, 0]
+            in_bounds = (u_k >= 0) & (u_k < W) & (v_k >= 0) & (v_k < H)
+            depth_ok = (z_k - kf_d_s).abs() < delta_z
+            # color NCC: sample kf image at reprojected coords, compare
+            kf_img = kf.original_image.cuda().float()[None]  # [1,3,H,W]
+            kf_rgb = F.grid_sample(kf_img, grid, mode='bilinear',
+                                   padding_mode='zeros', align_corners=True)[0]  # [3,H,W]
+            # normalized color diff (mean-subtracted per-channel → exposure immune)
+            cur_mean = gt_img.mean(dim=(1, 2), keepdim=True)
+            kf_mean = kf_rgb.mean(dim=(1, 2), keepdim=True)
+            cur_n = gt_img - cur_mean
+            kf_n = kf_rgb - kf_mean
+            # per-pixel cosine similarity of normalized RGB
+            dot = (cur_n * kf_n).sum(dim=0)
+            norm_c = cur_n.norm(dim=0).clamp(min=1e-6)
+            norm_k = kf_n.norm(dim=0).clamp(min=1e-6)
+            ncc = dot / (norm_c * norm_k)
+            color_ok = ncc > ncc_thr
+            proof_count += (valid & in_bounds & depth_ok & color_ok).float()
+        # static proof: consistent in >= 2 keyframes
+        return proof_count >= 2.0
+
+    def _tracking_gt(self, viewpoint, prev):
+        """grand GT-Pose protocol replacement for tracking(): inject the GT
+        pose directly, keep the flow_mask dynamic-motion segmentation (its
+        inputs -- images/depth/intrinsic/motion_mask -- do not depend on the
+        camera pose, so the mask is identical to the official path), and do
+        ONE no-grad render with the same call form as the official tracking()
+        tail so run() still gets median_depth / n_touched for keyframing.
+        No pose_optimizer, no flow_cam twist estimate, no tracking loop."""
+        viewpoint.update_RT(viewpoint.R_gt, viewpoint.T_gt)
+
+        # SEG_EM render reuse: one no-grad static render serves both the EM
+        # mask and the tail median_depth/n_touched readout (identical call
+        # form, GT pose fixed) -- removes the extra per-frame render.
+        _em_rp = None
+        if self.flow_mask and int(os.environ.get("FLOW4D_SEG_EM", "0")) >= 1:
+            with torch.no_grad():
+                _em_rp = render(
+                    viewpoint, self.gaussians, self.pipeline_params, self.background,
+                    dynamic=False, dx=None, ds=None, dr=None)
+
+        if self.flow_mask:
+            if int(os.environ.get("FLOW4D_FLOW_GATE", "0")) >= 1:
+                flow_back = viewpoint.generate_flow_gated(
+                    viewpoint.original_image.cuda(), prev.original_image.cuda(), prev)
+            else:
+                flow_back = viewpoint.generate_flow(
+                    viewpoint.original_image.cuda(), prev.original_image.cuda(),
+                    tracking=True)
+            depth_tensor = torch.from_numpy(viewpoint.depth).cuda().squeeze().type(torch.float32)
+            if int(os.environ.get("FLOW4D_SEG_EM", "0")) >= 1:
+                flow_mask, _E, _pstat = self._seg_em_mask(viewpoint, rp=_em_rp)
+            else:
+                results = segment_motion_parametric(
+                    depth_tensor,
+                    flow_back.permute(2, 0, 1),
+                    viewpoint.intrinsic.cuda(),
+                    flow_mode='grid',
+                    ds=1,
+                    robust_iters=30,
+                    k_mad=self.flow_cam_thres,
+                    motion_mask=viewpoint.motion_mask.cuda(),
+                )
+                flow_mask = results['mask_bool']
+                _pstat = (~flow_mask).float()
+
+            # Direction-1: Temporal Transport Evidence (FLOW4D_TEMPORAL_SEG=1).
+            # Bayesian log-odds filter: warp prev dynamic belief via OFA flow,
+            # accumulate evidence across frames. Only persistent motion survives.
+            if int(os.environ.get("FLOW4D_TEMPORAL_SEG", "0")) >= 1:
+                flow_mask = self._temporal_evidence_filter(
+                    viewpoint, flow_back, _pstat, flow_mask)
+
+            # 大改1a: Geometric Static-Proof override (FLOW4D_STATIC_PROOF=1).
+            # Multi-view sensor depth consistency forcibly reclaims static
+            # pixels misclassified as dynamic by 2D residual.
+            if int(os.environ.get("FLOW4D_STATIC_PROOF", "0")) >= 1:
+                _proof = self._static_proof_mask(viewpoint)
+                flow_mask = flow_mask & (~_proof)
+
+            # Innovation B: Causal Disocclusion Carving.
+            # Pixels that were inside prev dynamic silhouette but now have
+            # opacity>=0.8 are newly-exposed static background, NOT dynamic.
+            if int(os.environ.get("FLOW4D_DISOCCLUSION", "0")) >= 1:
+                if self._prev_dyn_mask is not None and _em_rp is not None:
+                    H, W = flow_mask.shape
+                    _pb = flow_back
+                    yy, xx = torch.meshgrid(
+                        torch.arange(H, device=flow_mask.device, dtype=torch.float32),
+                        torch.arange(W, device=flow_mask.device, dtype=torch.float32), indexing='ij')
+                    gx = 2.0 * xx / (W - 1) - 1.0 + _pb[..., 0] * (W / (W - 1))
+                    gy = 2.0 * yy / (H - 1) - 1.0 + _pb[..., 1] * (H / (H - 1))
+                    grid = torch.stack([gx, gy], dim=-1)[None]
+                    warped_dyn = F.grid_sample(
+                        self._prev_dyn_mask[None, None].float(), grid,
+                        mode='nearest', padding_mode='zeros', align_corners=True)[0, 0] > 0.5
+                    _opa_now = _em_rp["opacity"].squeeze()
+                    disoccluded = warped_dyn & (_opa_now >= 0.8)
+                    flow_mask = flow_mask & (~disoccluded)
+                self._prev_dyn_mask = flow_mask.detach().clone()
+
+            viewpoint.motion_mask = viewpoint.motion_mask & (~flow_mask)
+            if int(os.environ.get("FLOW4D_SEG_EM", "0")) >= 1:
+                self._seg_em_iou_update(viewpoint)
+
+        if _em_rp is not None:
+            render_pkg = _em_rp
+        else:
+            with torch.no_grad():
+                render_pkg = render(
+                    viewpoint, self.gaussians, self.pipeline_params, self.background,
+                    dynamic=False, dx=None, ds=None, dr=None)
+        self.median_depth = get_median_depth(render_pkg["depth"], render_pkg["opacity"])
+        return render_pkg
+
+
+    def tracking(self, cur_frame_idx, viewpoint, last_keyframe_idx):
+        start_time = time.time()
+        prev = self.cameras[cur_frame_idx - self.use_every_n_frames]
+
+        # grand GT-Pose protocol (env-gated; unset = official tracking path
+        # byte-identical): skip ALL camera-pose tracking (pose_optimizer Adam,
+        # flow_cam twist estimate, tracking_itr_num render/optimize loop) and
+        # inject the GT pose, so the whole HARD_CAP_MS budget goes to backend
+        # mapping / dynamic update. flow_mask segmentation is KEPT.
+        if os.environ.get("FLOW4D_GT_POSE", "0") == "1":
+            return self._tracking_gt(viewpoint, prev)
+
+        if int(os.environ.get("FLOW4D_GN_POSE", "0")) >= 1:
+            # innovation-5 pose proxy: constant-velocity warm-start instead of
+            # copy-prev (full analytical GN/LM is Phase 2).
+            viewpoint.update_RT_vel(self.cameras, cur_frame_idx,
+                                    step=self.use_every_n_frames)
+        else:
+            viewpoint.update_RT(prev.R, prev.T)
+        
+        opt_params = []
+        opt_params.append(
+            {
+                "params": [viewpoint.cam_rot_delta],
+                "lr": self.config["Training"]["lr"]["cam_rot_delta"],
+                "name": "rot_{}".format(viewpoint.uid),
+            }
+        )
+        opt_params.append(
+            {
+                "params": [viewpoint.cam_trans_delta],
+                "lr": self.config["Training"]["lr"]["cam_trans_delta"],
+                "name": "trans_{}".format(viewpoint.uid),
+            }
+        )
+        opt_params.append(
+            {
+                "params": [viewpoint.exposure_a],
+                "lr": 0.01,
+                "name": "exposure_a_{}".format(viewpoint.uid),
+            }
+        )
+        opt_params.append(
+            {
+                "params": [viewpoint.exposure_b],
+                "lr": 0.01,
+                "name": "exposure_b_{}".format(viewpoint.uid),
+            }
+        )
+        
+        pose_optimizer = torch.optim.Adam(opt_params, capturable=True)
+        
+        with torch.no_grad():
+            dxyz, d_rot, d_scale = None, None, None
+        
+        output_dir = os.path.join(self.config["Results"]["save_dir"], "tracking")
+        os.makedirs(output_dir, exist_ok=True)
+        initial_motion_mask = viewpoint.motion_mask.clone()
+
+        if self.flow_mask:
+            if self.save_results:
+                render_pkg = render(
+                    viewpoint, self.gaussians, self.pipeline_params, self.background, dynamic=False, dx=dxyz, ds=d_scale, dr=d_rot, mask=(self.gaussians.dygs==False))
+
+            if int(os.environ.get("FLOW4D_FLOW_GATE", "0")) >= 1:
+                flow_back = viewpoint.generate_flow_gated(
+                    viewpoint.original_image.cuda(), prev.original_image.cuda(), prev)
+            else:
+                flow_back = viewpoint.generate_flow(viewpoint.original_image.cuda(), prev.original_image.cuda(),
+                                                tracking=True)
+            
+            depth_tensor = torch.from_numpy(viewpoint.depth).cuda().squeeze().type(torch.float32)
+            H, W = depth_tensor.shape
+            if int(os.environ.get("FLOW4D_SEG_EM", "0")) >= 1:
+                flow_mask, E_em, _ = self._seg_em_mask(viewpoint)
+                # results-compatible dict for the downstream flow_cam/save
+                # branches; xi is recomputed by fit_twist_weighted below.
+                results = {'mask_bool': flow_mask,
+                           'rigid_flow_out': torch.zeros(2, H, W, device=flow_mask.device),
+                           'xi': torch.zeros(6, device=flow_mask.device),
+                           'resid_px': E_em}
+            else:
+                results = segment_motion_parametric(
+                                    depth_tensor, 
+                                    flow_back.permute(2,0,1), 
+                                    viewpoint.intrinsic.cuda(),
+                                    flow_mode='grid',
+                                    ds=1,
+                                    robust_iters=30,
+                                    k_mad=self.flow_cam_thres,
+                                    motion_mask=viewpoint.motion_mask.cuda()
+                                )
+            flow_mask = results['mask_bool']
+            
+            viewpoint.motion_mask = viewpoint.motion_mask & (~flow_mask)
+            if int(os.environ.get("FLOW4D_SEG_EM", "0")) >= 1:
+                self._seg_em_iou_update(viewpoint)
+
+            rigid_flow = results['rigid_flow_out'].permute(1,2,0)
+
+            if self.save_results:
+                value_np = results['resid_px'].detach().cpu().numpy()
+
+                plt.figure(figsize=(6, 4))
+                plt.imshow(value_np, cmap='viridis', origin='upper')
+                plt.colorbar(label='Value')
+                plt.xlabel('W')
+                plt.ylabel('H')
+                plt.title('Value Map Heatmap')
+                plt.tight_layout()
+                plt.savefig(os.path.join(output_dir, f"tracking_{viewpoint.uid}_resid_heatmap.png"))
+
+
+            if self.flow_cam:
+
+                xi = results['xi']                                # [6], on CUDA/float32 already
+
+                depth_valid = (depth_tensor > 0) & torch.isfinite(depth_tensor)
+
+                static_prior = initial_motion_mask.cuda().bool() if 'initial_motion_mask' in locals() else torch.ones_like(depth_valid, dtype=torch.bool)
+
+                static_from_residual = ~results['mask_bool']
+                static_refit_mask = depth_valid & static_prior & static_from_residual  
+                valid_extent = static_refit_mask.sum().item() / static_refit_mask.numel()
+                static_inliers_ds = F.interpolate(static_refit_mask[None,None].float(), size=(H,W), mode='nearest').squeeze().bool()
+                
+                flow_px = flow_to_pixels(flow_back.permute(2,0,1), H, W, mode='grid')
+                depth_valid = (depth_tensor > 0) & torch.isfinite(depth_tensor)
+                depth_ds, depth_valid_ds, flow_px_ds, Kds = depth_tensor, depth_valid, flow_px, viewpoint.intrinsic.cuda()
+                
+                xi = fit_twist_weighted(depth_ds, flow_px_ds, Kds, static_inliers_ds, robust=True, iters=30)
+
+                rigid_flow_px = predict_rigid_flow_px(depth_ds, Kds, xi)
+                rigid_flow_out = pixels_to_flow_units(rigid_flow_px, H, W, mode='grid')
+
+                rigid_flow_out[:, ~static_inliers_ds] = 0.0
+
+                rigid_flow_out = rigid_flow_out.permute(1,2,0)
+                
+            
+                T_rel = SE3_exp(xi)                        
+                R_prev = prev.R.cuda().float()
+                t_prev = prev.T.cuda().float()
+                T_prev = torch.eye(4, device=R_prev.device, dtype=R_prev.dtype)
+                T_prev[:3,:3] = R_prev
+                T_prev[:3,  3] = t_prev
+
+                T_new = T_prev @ T_rel                         
+
+                T_curr = T_new
+
+                max_translation = self.flow_cam_maxt * valid_extent  
+                max_rot_deg = self.flow_cam_maxr * valid_extent      
+                max_rot = torch.deg2rad(torch.tensor(max_rot_deg, device=T_curr.device))
+
+                delta_t = T_curr[:3, 3] - T_prev[:3, 3]
+                delta_R = T_curr[:3, :3] @ T_prev[:3, :3].T
+
+                trace = torch.clamp((torch.trace(delta_R) - 1.0) / 2.0, -1.0, 1.0)
+                angle = torch.acos(trace)
+
+                trans_norm = torch.norm(delta_t)
+                s_t = max_translation / (trans_norm + 1e-10)
+
+                s_r = max_rot / (angle + 1e-10)
+
+                s = torch.clamp(torch.minimum(s_t, s_r), max=1.0)
+
+                delta_t_scaled = s_t * delta_t
+
+                w = so3_log(delta_R)
+                delta_R_scaled = SO3_exp(s * w) 
+
+                T_curr[:3, :3] = delta_R_scaled @ T_prev[:3, :3]
+                T_curr[:3, 3]  = T_prev[:3, 3] + delta_t_scaled
+
+                viewpoint.R = T_curr[:3,:3]
+                viewpoint.T = T_curr[:3, 3]
+
+
+
+            # print('flow mask tracking time:', time.time() - start_time)
+            if self.save_results:# and (cur_frame_idx-last_keyframe_idx==5):
+                fig, axes = plt.subplots(1, 4, figsize=(15, 5))
+                axes[0].imshow(viewpoint.original_image.permute(1, 2, 0).cpu().numpy())
+                axes[0].set_title("Original Image")
+                axes[0].axis("off")
+
+                axes[1].imshow(~initial_motion_mask.cpu().numpy(), cmap='gray')
+                axes[1].set_title("Initial Motion Mask")
+                axes[1].axis("off")
+
+                axes[2].imshow(flow_mask.cpu().numpy(), cmap='gray')
+                axes[2].set_title("Refined Flow-based Motion Mask")
+                axes[2].axis("off")
+
+                axes[3].imshow((~viewpoint.motion_mask).cpu().numpy(), cmap='gray')
+                axes[3].set_title("Final Motion Mask")
+                axes[3].axis("off")
+
+                output_dir = os.path.join(self.config["Results"]["save_dir"], "tracking")
+                os.makedirs(output_dir, exist_ok=True)
+                plt.tight_layout()
+                plt.savefig(os.path.join(output_dir, f'tracking_{viewpoint.uid}_flowmask.png'), dpi=150)
+                plt.close()
+
+        # Phase-2 full analytical GN pose (FLOW4D_GN_POSE=2) was ROLLED BACK
+        # after A/B recheck: off_g5p2 dPSNR=-2.34 dB, ATE 0.358 vs 0.051
+        # (flow-residual GN accumulates RAFT noise without photometric
+        # refinement). The GN_POSE=1 proxy (const-vel init + 40 Adam) is kept.
+
+        loss_tracking_init = 0.0
+
+        # innovation-5 pose proxy (official tracking subset): reduced iteration
+        # budget with constant-velocity init. EM_POSE soft-weight variant was
+        # ROLLED BACK (off_g2 dPSNR=-4.32 dB, ATE 4x worse; report_innov.md).
+        _gn_pose = int(os.environ.get("FLOW4D_GN_POSE", "0")) >= 1
+        n_track = self.tracking_itr_num
+        if _gn_pose:
+            n_track = int(os.environ.get("FLOW4D_POSE_ITERS", "40"))
+
+        for tracking_itr in range(n_track):
+            render_pkg = render(
+                viewpoint, self.gaussians, self.pipeline_params, self.background, dynamic=False, dx=dxyz, ds=d_scale, dr=d_rot, mask=(self.gaussians.dygs==False),)
+            image, depth, opacity = (
+                render_pkg["render"],
+                render_pkg["depth"],
+                render_pkg["opacity"],
+            )
+            
+            # remove the dynamic object at frame 0
+            with torch.no_grad():
+                if self.dynamic_model and self.gaussians.deform_init and False:
+                    mask = viewpoint.reproject_mask(self.dataset, self.cameras[last_keyframe_idx])
+                else:
+                    mask = None
+
+
+            loss_tracking = get_loss_tracking(
+                self.config, 
+                image, 
+                depth, 
+                opacity, 
+                viewpoint, 
+                rm_dynamic=True, 
+                mask=mask, #not self.dynamic_model
+                save_img = False,
+            )
+
+            if tracking_itr == 0:
+                loss_tracking_init = loss_tracking.item()
+
+
+            
+
+            loss_tracking.backward()
+
+            with torch.no_grad():
+                pose_optimizer.step()
+                pose_optimizer.zero_grad()
+                if self.gaussians.init_deform == 'mlp':
+                    self.gaussians.deform.optimizer.zero_grad(set_to_none=True)
+                self.gaussians.optimizer.zero_grad(set_to_none=True)
+                converged = update_pose(viewpoint)
+
+            if converged:
+                break
+
+        self.median_depth = get_median_depth(depth, opacity)
+
+        
+        
+        with torch.no_grad():
+            render_pkg = render(
+                    viewpoint, self.gaussians, self.pipeline_params, self.background, dynamic=False, dx=dxyz, ds=d_scale, dr=d_rot)
+            
+        return render_pkg
+
+    def is_keyframe(
+        self,
+        cur_frame_idx,
+        last_keyframe_idx,
+        cur_frame_visibility_filter,
+        occ_aware_visibility,
+    ):
+        kf_translation = self.config["Training"]["kf_translation"]
+        kf_min_translation = self.config["Training"]["kf_min_translation"]
+        kf_overlap = self.config["Training"]["kf_overlap"]
+
+        curr_frame = self.cameras[cur_frame_idx]
+        last_kf = self.cameras[last_keyframe_idx]
+        pose_CW = getWorld2View2(curr_frame.R, curr_frame.T)
+        last_kf_CW = getWorld2View2(last_kf.R, last_kf.T)
+        last_kf_WC = torch.linalg.inv(last_kf_CW)
+        dist = torch.norm((pose_CW @ last_kf_WC)[0:3, 3])
+        dist_check = dist > kf_translation * self.median_depth
+        dist_check2 = dist > kf_min_translation * self.median_depth
+
+        _occ_v = occ_aware_visibility.get(last_keyframe_idx, cur_frame_visibility_filter)
+        # A2: align visibility sizes after sparse sync
+        if _occ_v.shape[0] != cur_frame_visibility_filter.shape[0]:
+            _n = cur_frame_visibility_filter.shape[0]
+            if _occ_v.shape[0] > _n:
+                _occ_v = _occ_v[:_n]
+            else:
+                _occ_v = torch.cat([_occ_v, torch.zeros(_n - _occ_v.shape[0], dtype=torch.bool, device=_occ_v.device)])
+        union = torch.logical_or(
+            cur_frame_visibility_filter, _occ_v
+        ).count_nonzero()
+        intersection = torch.logical_and(
+            cur_frame_visibility_filter, _occ_v
+        ).count_nonzero()
+        point_ratio_2 = intersection / union
+        return (point_ratio_2 < kf_overlap and dist_check2) or dist_check
+
+    def add_to_window(
+        self, cur_frame_idx, cur_frame_visibility_filter, occ_aware_visibility, window
+    ):
+        N_dont_touch = 2
+        window = [cur_frame_idx] + window
+        # remove frames which has little overlap with the current frame
+        curr_frame = self.cameras[cur_frame_idx]
+        to_remove = []
+        removed_frame = None
+        for i in range(N_dont_touch, len(window)):
+            kf_idx = window[i]
+            # grand data-association guard: backend map() builds occ_aware_visibility
+            # only for the optimized key_opt set (= current_window[:3] + overlap),
+            # which can be shorter than current_window when keyframe_selection_overlap
+            # returns few covisible frames (spring_0030 fast motion). A window frame
+            # absent from occ was not optimized this round -> no measured covisibility;
+            # skip it (keep in window, still bounded by the pose-based eviction below)
+            # instead of KeyError. Result-identical when every window frame has an occ
+            # entry (the supported len(key_opt)==len(current_window) case).
+            if kf_idx not in occ_aware_visibility:
+                continue
+            # A2: align visibility sizes after sparse sync
+            _occ_kf = occ_aware_visibility[kf_idx]
+            if _occ_kf.shape[0] != cur_frame_visibility_filter.shape[0]:
+                _n = cur_frame_visibility_filter.shape[0]
+                if _occ_kf.shape[0] > _n:
+                    _occ_kf = _occ_kf[:_n]
+                else:
+                    _occ_kf = torch.cat([_occ_kf, torch.zeros(_n - _occ_kf.shape[0], dtype=torch.bool, device=_occ_kf.device)])
+            # szymkiewicz–simpson coefficient
+            intersection = torch.logical_and(
+                cur_frame_visibility_filter, _occ_kf
+            ).count_nonzero()
+            denom = min(
+                cur_frame_visibility_filter.count_nonzero(),
+                _occ_kf.count_nonzero(),
+            )
+            point_ratio_2 = intersection / denom
+            cut_off = (
+                self.config["Training"]["kf_cutoff"]
+                if "kf_cutoff" in self.config["Training"]
+                else 0.4
+            )
+            if not self.initialized:
+                cut_off = 0.4
+            if point_ratio_2 <= cut_off:
+                to_remove.append(kf_idx)
+
+        if to_remove:
+            window.remove(to_remove[-1])
+            removed_frame = to_remove[-1]
+        kf_0_WC = torch.linalg.inv(getWorld2View2(curr_frame.R, curr_frame.T))
+
+        if len(window) > self.config["Training"]["window_size"]:
+            # we need to find the keyframe to remove...
+            inv_dist = []
+            for i in range(N_dont_touch, len(window)):
+                inv_dists = []
+                kf_i_idx = window[i]
+                kf_i = self.cameras[kf_i_idx]
+                kf_i_CW = getWorld2View2(kf_i.R, kf_i.T)
+                for j in range(N_dont_touch, len(window)):
+                    if i == j:
+                        continue
+                    kf_j_idx = window[j]
+                    kf_j = self.cameras[kf_j_idx]
+                    kf_j_WC = torch.linalg.inv(getWorld2View2(kf_j.R, kf_j.T))
+                    T_CiCj = kf_i_CW @ kf_j_WC
+                    inv_dists.append(1.0 / (torch.norm(T_CiCj[0:3, 3]) + 1e-6).item())
+                T_CiC0 = kf_i_CW @ kf_0_WC
+                k = torch.sqrt(torch.norm(T_CiC0[0:3, 3])).item()
+                inv_dist.append(k * sum(inv_dists))
+            
+            idx = np.argmax(inv_dist)
+            removed_frame = window[N_dont_touch + idx]
+            window.remove(removed_frame)
+
+        return window, removed_frame
+
+    def request_keyframe(self, cur_frame_idx, viewpoint, current_window, depthmap, add_new_gaussian=True, dynamic_render=False):
+        msg = ["keyframe", cur_frame_idx, viewpoint, current_window, depthmap, add_new_gaussian, dynamic_render]
+        self.backend_queue.put(msg)
+        self.requested_keyframe += 1
+
+    def reqeust_mapping(self, cur_frame_idx, viewpoint):
+        msg = ["map", cur_frame_idx, viewpoint]
+        self.backend_queue.put(msg)
+
+    def request_init(self, cur_frame_idx, viewpoint, depth_map):
+        msg = ["init", cur_frame_idx, viewpoint, depth_map]
+        self.backend_queue.put(msg)
+        self.requested_init = True
+
+    def sync_backend(self, data):
+        self.gaussians = data[1]
+        occ_aware_visibility = data[2]
+        keyframes = data[3]
+        self.occ_aware_visibility = occ_aware_visibility
+
+        for kf_id, kf_R, kf_T in keyframes:
+            self.cameras[kf_id].update_RT(kf_R.clone(), kf_T.clone())
+
+        # grand adaptation (env-gated, FLOW4D_FE_OPT_FREE=1): the frontend uses
+        # this synced gaussian copy FORWARD-ONLY (tracking render + the separate
+        # pose_optimizer). It never calls gaussians.optimizer.step(), so the
+        # clone's Adam moments (exp_avg / exp_avg_sq, ~2x the parameter bytes)
+        # and carried grads are dead GPU residency. On dense large scenes (crowd
+        # 928f) that dead weight OOMs the frontend tracking backward. Dropping it
+        # is result-identical: nothing on the frontend path reads optimizer state
+        # or grads. Guarded off by default -> AV2/short behavior unchanged.
+        if os.environ.get("FLOW4D_FE_OPT_FREE", "0") == "1":
+            _opt = getattr(self.gaussians, "optimizer", None)
+            if _opt is not None:
+                for _grp in _opt.param_groups:
+                    for _p in _grp["params"]:
+                        _p.grad = None
+                try:
+                    _opt.state.clear()
+                except Exception:
+                    pass
+            _def = getattr(self.gaussians, "deform", None)
+            if _def is not None and getattr(_def, "optimizer", None) is not None:
+                try:
+                    _def.optimizer.state.clear()
+                except Exception:
+                    pass
+            gc.collect()
+            torch.cuda.empty_cache()
+
+    def cleanup(self, cur_frame_idx):
+        self.cameras[cur_frame_idx].clean()
+        if cur_frame_idx % 1 == 0:
+            torch.cuda.empty_cache()
+
+    def offload_stale_bulk(self, cur_frame_idx):
+        # grand adaptation (env-gated, FLOW4D_ONLINE_OFFLOAD=1): long BONN seqs
+        # (>~500 frames) OOM in the frontend tracking backward because self.cameras
+        # retains every keyframe's bulk CUDA tensors (original_image + memoized
+        # flow/flow_back) forever; the official cleanup only nulls NON-keyframes
+        # one frame behind. Frontend tracking only reads current/prev/in-window
+        # cameras; eval_rendering pulls GT from dataset[idx] on disk and uses just
+        # the small pose tensors. So moving BULK of out-of-window cameras to CPU
+        # keeps frontend GPU residency flat in sequence length -- every value the
+        # program later reads is bit-identical (recoverable host copy, not a
+        # delete; nothing re-reads these on the GPU path). Off by default =>
+        # AV2/short-seq behavior byte-for-byte unchanged.
+        keep = set(self.current_window)
+        keep.add(cur_frame_idx)
+        keep.add(cur_frame_idx - self.use_every_n_frames)
+        if self.current_window:
+            keep.add(self.current_window[0])
+        for uid, cam in self.cameras.items():
+            if uid >= cur_frame_idx or uid in keep:
+                continue
+            for attr in ("original_image", "flow", "flow_back"):
+                v = getattr(cam, attr, None)
+                if isinstance(v, torch.Tensor) and v.is_cuda:
+                    setattr(cam, attr, v.cpu())
+    
+            
+    def run(self):
+        # init
+        cur_frame_idx = 0
+        last_keyframe_idx = 0
+        # projection_matrix for viewpoints
+        projection_matrix = getProjectionMatrix2(
+            znear=0.01,
+            zfar=100.0,
+            fx=self.dataset.fx,
+            fy=self.dataset.fy,
+            cx=self.dataset.cx,
+            cy=self.dataset.cy,
+            W=self.dataset.width,
+            H=self.dataset.height,
+        ).transpose(0, 1)
+        projection_matrix = projection_matrix.to(device=self.device)
+        tic = torch.cuda.Event(enable_timing=True)
+        toc = torch.cuda.Event(enable_timing=True)
+        # 
+        dynamic_render=False
+        keyframe_list = [0]
+        while True:
+            if self.q_vis2main.empty():
+                if self.pause:
+                    continue
+            else:
+                data_vis2main = self.q_vis2main.get()
+                self.pause = data_vis2main.flag_pause
+                if self.pause:
+                    self.backend_queue.put(["pause"])
+                    continue
+                else:
+                    self.backend_queue.put(["unpause"])
+
+            if self.frontend_queue.empty():
+                tic.record()
+                if cur_frame_idx >= len(self.dataset):
+                    eval_ate(
+                        self.cameras,
+                        self.kf_indices,
+                        self.save_dir,
+                        0,
+                        final=True,
+                        monocular=self.monocular,
+                    )
+                    if self.save_results:
+                        save_gaussians(
+                            self.gaussians, self.save_dir, "final", final=True
+                        )
+                    break
+
+                if self.requested_init:
+                    time.sleep(0.01)
+                    continue
+
+                if self.single_thread and self.requested_keyframe > 0 and not int(os.environ.get("FLOW4D_ASYNC_TRACK", "0")):
+                    time.sleep(0.01)
+                    continue
+
+                if not self.initialized and self.requested_keyframe > 0:
+                    time.sleep(0.01)
+                    continue
+                if self.requested_keyframe > 0 and (cur_frame_idx - last_keyframe_idx) >= self.kf_interval and not int(os.environ.get("FLOW4D_ASYNC_TRACK", "0")):
+                    time.sleep(0.01)
+                    continue
+                    
+                # grand adaptation (env-gated, FLOW4D_GRACEFUL_STOP=1): on a
+                # frontend CUDA OOM (viewpoint/YOLO init or tracking backward),
+                # stop the online loop at the last fully-tracked frame instead
+                # of crashing the whole run. Downstream N_frames/eval_rendering/
+                # refinement all iterate self.cameras, so metrics are computed
+                # over the valid (processed) frames only. OOM is a recoverable
+                # allocator error; empty_cache reclaims for the eval passes.
+                # Disclosed truncation: coverage < full sequence on huge scenes.
+                try:
+                    viewpoint = Camera.init_from_dataset(
+                        self.dataset, cur_frame_idx, projection_matrix
+                    )
+                    viewpoint.compute_grad_mask(self.config)
+
+                    self.cameras[cur_frame_idx] = viewpoint
+
+                    if self.reset:
+                        self.initialize(cur_frame_idx, viewpoint)
+                        self.current_window.append(cur_frame_idx)
+                        cur_frame_idx += 1
+                        continue
+
+                    self.initialized = self.initialized or (
+                        len(self.current_window) == self.window_size
+                    )
+
+                    # Tracking
+                    start_time = time.time()
+                    render_pkg = self.tracking(cur_frame_idx, viewpoint, last_keyframe_idx)
+                    tracking_time = time.time() - start_time
+                    print('Tracking time: ', tracking_time)
+                    # grand adaptation: two processes share one 8GB card; release
+                    # reserved-but-free blocks so the backend can allocate (hygiene
+                    # only, no algorithm change; ~ms/frame disclosed in report).
+                    torch.cuda.empty_cache()
+                except torch.cuda.OutOfMemoryError:
+                    if os.environ.get("FLOW4D_GRACEFUL_STOP", "0") != "1":
+                        raise
+                    # drop the partially-processed frame (no valid tracked pose);
+                    # keep frames 0..cur_frame_idx-1 which are fully tracked.
+                    self.cameras.pop(cur_frame_idx, None)
+                    torch.cuda.empty_cache()
+                    Log("GRACEFUL_STOP: frontend OOM at frame", cur_frame_idx,
+                        "-> truncating to", len(self.cameras), "valid frames")
+                    break
+                current_window_dict = {}
+                current_window_dict[self.current_window[0]] = self.current_window[1:]
+                keyframes = [self.cameras[kf_idx] for kf_idx in self.current_window]
+                if self.dynamic_model and self.gaussians.init_deform == 'mlp':
+                    self.gaussians.deform.deform.reg_loss = 0.
+                check_time = (cur_frame_idx - last_keyframe_idx) >= self.kf_interval
+                # Plan B: micro-mapping between keyframes (amortized optimization)
+                _micro_n = int(os.environ.get("FLOW4D_MICRO_MAP", "0"))
+                _micro_stride = int(os.environ.get("FLOW4D_MICRO_STRIDE", "1"))
+                if _micro_n > 0 and self.initialized and not check_time and cur_frame_idx > 0 and cur_frame_idx % _micro_stride == 0:
+                    self.backend_queue.put(["micro_map", cur_frame_idx])
+                    # fire-and-forget: backend accumulates micro-steps, no sync needed
+                if self.requested_keyframe > 0 and not int(os.environ.get("FLOW4D_ASYNC_TRACK", "0")):
+                    self.cleanup(cur_frame_idx-1)
+                    cur_frame_idx += 1
+                    print("skip")
+                    continue
+                last_keyframe_idx = self.current_window[0]
+                curr_visibility = (render_pkg["n_touched"] > 0).bool()  # grand: bool vs int64, result-identical, 8x smaller
+                create_kf = self.is_keyframe(
+                    cur_frame_idx,
+                    last_keyframe_idx,
+                    curr_visibility,
+                    self.occ_aware_visibility,
+                )
+                if len(self.current_window) < self.window_size:
+                    _occ_last = self.occ_aware_visibility.get(last_keyframe_idx, curr_visibility)
+                    # A2: align visibility sizes (ack may have different gaussian count)
+                    if _occ_last.shape[0] != curr_visibility.shape[0]:
+                        _n = curr_visibility.shape[0]
+                        if _occ_last.shape[0] > _n:
+                            _occ_last = _occ_last[:_n]
+                        else:
+                            _occ_last = torch.cat([_occ_last, torch.zeros(_n - _occ_last.shape[0], dtype=torch.bool, device=_occ_last.device)])
+                    union = torch.logical_or(
+                        curr_visibility, _occ_last
+                    ).count_nonzero()
+                    intersection = torch.logical_and(
+                        curr_visibility, _occ_last
+                    ).count_nonzero()
+                    point_ratio = intersection / union
+                    create_kf = (
+                        check_time
+                        and point_ratio < self.config["Training"]["kf_overlap"]
+                    )
+                if self.single_thread and not int(os.environ.get("FLOW4D_ASYNC_TRACK", "0")):
+                    create_kf = check_time and create_kf
+                
+                create_kf = ((cur_frame_idx - last_keyframe_idx) >= self.kf_interval) or create_kf or cur_frame_idx == self.dystart
+                
+                
+                
+                if self.dataset.dynamic_objects > self.dynamic_objects and cur_frame_idx>0:
+                    create_kf = True
+                    new_object = True
+                else:
+                    new_object = False
+                    
+                if create_kf:
+                    keyframe_list.append(cur_frame_idx)
+                    self.current_window, removed = self.add_to_window(
+                        cur_frame_idx,
+                        curr_visibility,
+                        self.occ_aware_visibility,
+                        self.current_window,
+                    )
+                    # Plan B: update last_keyframe_idx immediately so next iteration's
+                    # check_time uses the new kf (prevents stale-index double trigger)
+                    if os.environ.get("FLOW4D_KF_INTERVAL", "") or int(os.environ.get("FLOW4D_MICRO_MAP", "0")) > 0:
+                        last_keyframe_idx = cur_frame_idx
+                    if self.monocular and not self.initialized and removed is not None:
+                        self.reset = True
+                        Log(
+                            "Keyframes lacks sufficient overlap to initialize the map, resetting."
+                        )
+                        continue
+                    depth_map = self.add_new_keyframe(
+                        cur_frame_idx,
+                        depth=render_pkg["depth"],
+                        opacity=render_pkg["opacity"],
+                        init=False,
+                    )
+                    self.request_keyframe(
+                        cur_frame_idx, viewpoint, self.current_window, depth_map, True, dynamic_render
+                    )
+                    # ASYNC_TRACK: populate visibility locally (backend sync won't arrive in time)
+                    if int(os.environ.get("FLOW4D_ASYNC_TRACK", "0")):
+                        self.occ_aware_visibility[cur_frame_idx] = curr_visibility
+                    
+                    temp_log = ("create keyframe:", cur_frame_idx, 
+                                "add new gaussian:", True, 
+                                "point_ratio:", point_ratio, 
+                                "dynamic_render:", dynamic_render)
+                    
+                    Log(tag="Frontend", *temp_log)
+                    if not int(os.environ.get("FLOW4D_ASYNC_TRACK", "0")):
+                        self.cameras[cur_frame_idx-1].clean_key()
+                else:
+                    if not int(os.environ.get("FLOW4D_ASYNC_TRACK", "0")):
+                        self.cleanup(cur_frame_idx-1)
+                if os.environ.get("FLOW4D_ONLINE_OFFLOAD", "0") == "1":
+                    self.offload_stale_bulk(cur_frame_idx)
+                    if cur_frame_idx % self.kf_interval == 0:
+                        torch.cuda.empty_cache()
+                cur_frame_idx += 1
+                self.dynamic_objects = self.dataset.dynamic_objects
+                if (
+                    # self.save_results
+                    # and self.save_trj
+                    self.save_trj
+                    and create_kf
+                    and len(self.kf_indices) % self.save_trj_kf_intv == 0
+                ):
+                    Log("Evaluating ATE at frame: ", cur_frame_idx)
+                    eval_ate(
+                        self.cameras,
+                        self.kf_indices,
+                        self.save_dir,
+                        cur_frame_idx,
+                        monocular=self.monocular,
+                    )
+                toc.record()
+                torch.cuda.synchronize()
+                if create_kf and not int(os.environ.get("FLOW4D_ASYNC_TRACK", "0")) and not int(os.environ.get("FLOW4D_MICRO_MAP", "0")):
+                    # throttle at 3fps when keyframe is added
+                    duration = tic.elapsed_time(toc)
+                    time.sleep(max(0.01, 1.0 / 3.0 - duration / 1000))
+            else:
+                data = self.frontend_queue.get()
+                if data[0] == "sync_backend":
+                    self.sync_backend(data)
+
+                elif data[0] == "keyframe":
+                    self.sync_backend(data)
+                    self.requested_keyframe -= 1
+
+                elif data[0] == "keyframe_ack":
+                    # A2: lightweight ack — update visibility + poses, no gaussian clone
+                    self.occ_aware_visibility = data[1]
+                    for kf_id, kf_R, kf_T in data[2]:
+                        if kf_id in self.cameras:
+                            self.cameras[kf_id].update_RT(kf_R.clone(), kf_T.clone())
+                    self.requested_keyframe -= 1
+
+                elif data[0] == "init":
+                    self.sync_backend(data)
+                    self.requested_init = False
+
+                elif data[0] == "graceful_stop":
+                    # grand: backend map() hit a structural OOM (FLOW4D_GRACEFUL_STOP=1)
+                    # and asked us to truncate the online loop. The backend stays
+                    # alive to serve sync_backend_final + refinement, so the final
+                    # handshake completes and metrics cover the valid frames only
+                    # (same coverage protocol as the frontend-side OOM break below).
+                    Log("GRACEFUL_STOP: backend map() OOM at frame", cur_frame_idx,
+                        "-> truncating to", len(self.cameras), "valid frames")
+                    break
+
+                elif data[0] == "stop":
+                    Log("Frontend Stopped.")
+                    break
