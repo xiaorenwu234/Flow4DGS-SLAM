@@ -744,7 +744,7 @@ class GaussianModel:
             scales = torch.cat([_base_scale, _base_scale, _base_scale - 1.6], dim=1)  # z-axis thin
             # Depth-confidence opacity: valid depth -> higher initial opacity
             _d_at_pts = _dm[_vi_c, _ui_c]
-            _conf = np.clip(1.0 - _d_at_pts / 3.0, 0.3, 0.9).astype(np.float32)  # farther = less confident = lower opacity
+            _conf = np.clip(1.0 - _d_at_pts / 3.0, 0.5, 0.9).astype(np.float32)  # floor 0.5: survive opacity<0.4 prune
             opacities = inverse_sigmoid(torch.from_numpy(_conf).cuda().unsqueeze(1))
 
 
@@ -2131,6 +2131,11 @@ class GaussianModel:
 
         if self.init_deform == 'offset':
             prune_mask = (self.get_opacity < min(0.4, min_opacity)).squeeze()
+            # Protect frozen static backbone from opacity pruning
+            if hasattr(self, '_frozen_static_mask') and self._frozen_static_mask is not None:
+                _fm = self._frozen_static_mask
+                _n = min(_fm.shape[0], prune_mask.shape[0])
+                prune_mask[:_n][_fm[:_n]] = False
         else:
             prune_mask = (self.get_opacity < min_opacity).squeeze()
         if max_screen_size:

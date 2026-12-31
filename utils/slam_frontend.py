@@ -667,6 +667,67 @@ class FrontEnd(mp.Process):
         except Exception:
             pass  # fallback to copy-prev
 
+    def _map_pnp_warm_start(self, viewpoint, prev, cur_frame_idx):
+        """Innovation-1: Map-to-Frame absolute PnP anchoring.
+        Render global static map -> NVOFA flow to current frame -> PnP.
+        Eliminates sqrt(T) drift by anchoring to global map coordinates."""
+        import cv2
+        try:
+            from utils.camera_utils import _ofa_session
+            _H, _W = prev.image_height, prev.image_width
+            _sess = _ofa_session(_W, _H)
+            if _sess is None:
+                return
+            # Render static map from prev pose (global accumulated gaussians)
+            with torch.no_grad():
+                _map_rp = render(
+                    prev, self.gaussians, self.pipeline_params, self.background,
+                    dynamic=False, dx=None, ds=None, dr=None,
+                    mask=(self.gaussians.dygs == False))
+            _map_img = _map_rp["render"]  # (3,H,W)
+            _map_depth = _map_rp["depth"].squeeze()  # (H,W)
+            _map_opa = _map_rp["opacity"].squeeze()  # (H,W)
+            # NVOFA flow: map_render -> current_frame
+            _map8 = (_map_img.clamp(0,1)*255).to(torch.uint8).permute(1,2,0).contiguous()
+            _cur8 = (viewpoint.original_image.clamp(0,1)*255).to(torch.uint8).permute(1,2,0).contiguous()
+            _flow_fwd, _cost = _sess.execute(_map8, _cur8)
+            # Anchors: high opacity (converged map) + low flow cost + valid depth
+            _anchor_mask = (_map_opa > 0.9) & (_cost < 20) & (_map_depth > 0.1)
+            _ys, _xs = torch.nonzero(_anchor_mask, as_tuple=True)
+            if _ys.numel() < 30:
+                return
+            _idx = torch.randperm(_ys.numel(), device='cuda')[:200]
+            _ay, _ax = _ys[_idx], _xs[_idx]
+            # Back-project MAP depth to world (absolute map coordinates)
+            _d = _map_depth[_ay, _ax]
+            _fx, _fy, _cx, _cy = prev.fx, prev.fy, prev.cx, prev.cy
+            _xc = (_ax.float() - _cx) / _fx * _d
+            _yc = (_ay.float() - _cy) / _fy * _d
+            _pts_cam = torch.stack([_xc, _yc, _d], dim=1)
+            _R_prev = prev.R.cuda()
+            _T_prev = prev.T.cuda()
+            _pts_world = (_pts_cam - _T_prev) @ _R_prev
+            # 2D in current frame
+            _flow_at = _flow_fwd[_ay, _ax]
+            _pts_2d_cur = torch.stack([_ax.float() + _flow_at[:,0], _ay.float() + _flow_at[:,1]], dim=1)
+            _in_b = (_pts_2d_cur[:,0] >= 0) & (_pts_2d_cur[:,0] < _W) & (_pts_2d_cur[:,1] >= 0) & (_pts_2d_cur[:,1] < _H)
+            if _in_b.sum() < 20:
+                return
+            _pts_world_np = _pts_world[_in_b].cpu().numpy().astype(np.float64)
+            _pts_2d_np = _pts_2d_cur[_in_b].cpu().numpy().astype(np.float64)
+            _K = np.array([[_fx, 0, _cx], [0, _fy, _cy], [0, 0, 1]], dtype=np.float64)
+            _ok, _rvec, _tvec, _inliers = cv2.solvePnPRansac(
+                _pts_world_np, _pts_2d_np, _K, None,
+                flags=cv2.SOLVEPNP_ITERATIVE, reprojectionError=3.0, iterationsCount=100)
+            if _ok and _inliers is not None and len(_inliers) >= 15:
+                _R_pnp, _ = cv2.Rodrigues(_rvec)
+                viewpoint.R = torch.from_numpy(_R_pnp).float().to(viewpoint.device)
+                viewpoint.T = torch.from_numpy(_tvec.flatten()).float().to(viewpoint.device)
+                return True
+        except Exception:
+            pass  # fallback to frame-to-frame PnP
+        return False
+
     def tracking(self, cur_frame_idx, viewpoint, last_keyframe_idx):
         start_time = time.time()
         prev = self.cameras[cur_frame_idx - self.use_every_n_frames]
@@ -688,8 +749,15 @@ class FrontEnd(mp.Process):
             viewpoint.update_RT(prev.R, prev.T)
 
         # Innovation-4: NVOFA static-anchor PnP warm start (FLOW4D_PNP_TRACK=1)
+        _map_pnp_ok = False
+        _fast = int(os.environ.get("FLOW4D_FAST", "0")) >= 1
         if int(os.environ.get("FLOW4D_PNP_TRACK", "1")) and cur_frame_idx > 2:
-            self._pnp_warm_start(viewpoint, prev, cur_frame_idx)
+            if cur_frame_idx > 20 and int(os.environ.get("FLOW4D_MAP_PNP", "1")):
+                # Map-to-Frame: absolute anchoring to global static map
+                _map_pnp_ok = self._map_pnp_warm_start(viewpoint, prev, cur_frame_idx)
+            else:
+                # Frame-to-Frame: bootstrap before map is mature
+                self._pnp_warm_start(viewpoint, prev, cur_frame_idx)
 
         opt_params = []
         opt_params.append(
@@ -745,13 +813,21 @@ class FrontEnd(mp.Process):
             depth_tensor = torch.from_numpy(viewpoint.depth).cuda().squeeze().type(torch.float32)
             H, W = depth_tensor.shape
             if int(os.environ.get("FLOW4D_SEG_EM", "2")) >= 1:
-                flow_mask, E_em, _ = self._seg_em_mask(viewpoint)
-                # results-compatible dict for the downstream flow_cam/save
-                # branches; xi is recomputed by fit_twist_weighted below.
-                results = {'mask_bool': flow_mask,
-                           'rigid_flow_out': torch.zeros(2, H, W, device=flow_mask.device),
-                           'xi': torch.zeros(6, device=flow_mask.device),
-                           'resid_px': E_em}
+                if _map_pnp_ok and _fast:
+                    # Cut-3: skip pre-refinement EM render (post-correction handles it)
+                    flow_mask = torch.zeros(H, W, dtype=torch.bool, device='cuda')
+                    results = {'mask_bool': flow_mask,
+                               'rigid_flow_out': torch.zeros(2, H, W, device='cuda'),
+                               'xi': torch.zeros(6, device='cuda'),
+                               'resid_px': torch.zeros(H, W, device='cuda')}
+                else:
+                    flow_mask, E_em, _ = self._seg_em_mask(viewpoint)
+                    # results-compatible dict for the downstream flow_cam/save
+                    # branches; xi is recomputed by fit_twist_weighted below.
+                    results = {'mask_bool': flow_mask,
+                               'rigid_flow_out': torch.zeros(2, H, W, device=flow_mask.device),
+                               'xi': torch.zeros(6, device=flow_mask.device),
+                               'resid_px': E_em}
             else:
                 results = segment_motion_parametric(
                                     depth_tensor, 
@@ -784,7 +860,7 @@ class FrontEnd(mp.Process):
                 plt.savefig(os.path.join(output_dir, f"tracking_{viewpoint.uid}_resid_heatmap.png"))
 
 
-            if self.flow_cam:
+            if self.flow_cam and not _map_pnp_ok:
 
                 xi = results['xi']                                # [6], on CUDA/float32 already
 
@@ -839,7 +915,7 @@ class FrontEnd(mp.Process):
 
                 s = torch.clamp(torch.minimum(s_t, s_r), max=1.0)
 
-                delta_t_scaled = s_t * delta_t
+                delta_t_scaled = torch.clamp(s_t, max=1.0) * delta_t
 
                 w = so3_log(delta_R)
                 delta_R_scaled = SO3_exp(s * w) 
@@ -894,6 +970,11 @@ class FrontEnd(mp.Process):
         if int(os.environ.get("FLOW4D_PNP_TRACK", "1")):
             n_track = int(os.environ.get("FLOW4D_PNP_ITERS", "8"))
 
+        # Cut-2: early stop + reduced steps (FLOW4D_FAST=1)
+        if _fast:
+            n_track = min(n_track, 12)
+        _prev_loss = float('inf')
+
         for tracking_itr in range(n_track):
             render_pkg = render(
                 viewpoint, self.gaussians, self.pipeline_params, self.background, dynamic=False, dx=dxyz, ds=d_scale, dr=d_rot, mask=(self.gaussians.dygs==False),)
@@ -925,8 +1006,12 @@ class FrontEnd(mp.Process):
             if tracking_itr == 0:
                 loss_tracking_init = loss_tracking.item()
 
-
-            
+            # Cut-2: adaptive early stop when loss converges
+            if _fast and tracking_itr >= 3:
+                _cur_loss = loss_tracking.item()
+                if abs(_prev_loss - _cur_loss) < 0.01 * _prev_loss:
+                    break
+                _prev_loss = _cur_loss
 
             loss_tracking.backward()
 
@@ -943,10 +1028,37 @@ class FrontEnd(mp.Process):
 
         self.median_depth = get_median_depth(depth, opacity)
 
+        # Bug-fix: post-alignment segmentation correction.
+        # Re-segment with refined pose to prevent static→dynamic avalanche.
+        _post_rp = None
+        if int(os.environ.get("FLOW4D_SEG_EM", "2")) >= 1 and self.flow_mask:
+            with torch.no_grad():
+                _post_rp = render(
+                    viewpoint, self.gaussians, self.pipeline_params, self.background,
+                    dynamic=False, dx=dxyz, ds=d_scale, dr=d_rot,
+                    mask=(self.gaussians.dygs == False))
+                _post_mask, _, _post_pstat = self._seg_em_mask(viewpoint, rp=_post_rp)
+                # Apply STATIC_PROOF: only on keyframes when FAST (saves ~40ms/frame)
+                if int(os.environ.get("FLOW4D_STATIC_PROOF", "1")) >= 1:
+                    if not _fast or (cur_frame_idx - last_keyframe_idx) >= 5:
+                        _proof = self._static_proof_mask(viewpoint)
+                        _post_mask = _post_mask & (~_proof)
+                # Apply TEMPORAL_SEG: Bayesian persistence filter
+                if int(os.environ.get("FLOW4D_TEMPORAL_SEG", "1")) >= 1:
+                    _post_mask = self._temporal_evidence_filter(
+                        viewpoint, flow_back, _post_pstat, _post_mask)
+                # Overwrite with corrected mask (refined pose → accurate seg)
+                viewpoint.motion_mask = initial_motion_mask & (~_post_mask)
+                self._prev_dyn_mask = _post_mask.detach().clone()
+
         
         
-        with torch.no_grad():
-            render_pkg = render(
+        # Cut-3: reuse post-alignment render when available (saves 1 full render)
+        if _fast and _post_rp is not None:
+            render_pkg = _post_rp
+        else:
+            with torch.no_grad():
+                render_pkg = render(
                     viewpoint, self.gaussians, self.pipeline_params, self.background, dynamic=False, dx=dxyz, ds=d_scale, dr=d_rot)
             
         return render_pkg
@@ -961,6 +1073,10 @@ class FrontEnd(mp.Process):
         kf_translation = self.config["Training"]["kf_translation"]
         kf_min_translation = self.config["Training"]["kf_min_translation"]
         kf_overlap = self.config["Training"]["kf_overlap"]
+        # Cut-4: widen kf interval (FLOW4D_KF_SCALE > 1 = fewer keyframes)
+        _kf_scale = float(os.environ.get("FLOW4D_KF_SCALE", "1.0"))
+        kf_translation *= _kf_scale
+        kf_min_translation *= _kf_scale
 
         curr_frame = self.cameras[cur_frame_idx]
         last_kf = self.cameras[last_keyframe_idx]

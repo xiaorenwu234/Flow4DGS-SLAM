@@ -800,29 +800,35 @@ class BackEnd(mp.Process):
         if not hasattr(self, '_frozen_mask'):
             self._frozen_mask = torch.zeros(self.gaussians._xyz.shape[0], dtype=torch.bool, device=self.gaussians._xyz.device)
             self._freeze_hooks = []
-        # Resize if gaussians grew (densification)
+        # Resize if gaussians grew (densification) or shrunk (pruning)
         if self._frozen_mask.shape[0] < _freeze_mask.shape[0]:
             _pad = torch.zeros(_freeze_mask.shape[0] - self._frozen_mask.shape[0], dtype=torch.bool, device=_freeze_mask.device)
             self._frozen_mask = torch.cat([self._frozen_mask, _pad])
+        elif self._frozen_mask.shape[0] > _freeze_mask.shape[0]:
+            self._frozen_mask = self._frozen_mask[:_freeze_mask.shape[0]]
         _new_freeze = _freeze_mask & ~self._frozen_mask[:_freeze_mask.shape[0]]
         if int(_new_freeze.sum()) == 0:
             return
         self._frozen_mask[:_freeze_mask.shape[0]] = self._frozen_mask[:_freeze_mask.shape[0]] | _new_freeze
-        # Register persistent gradient hooks (only once per parameter)
-        if not self._freeze_hooks:
-            _fm = self._frozen_mask
-            def _make_hook(mask_ref):
-                def _hook(grad):
-                    n = min(grad.shape[0], mask_ref.shape[0])
-                    grad[:n][mask_ref[:n]] = 0
-                    return grad
-                return _hook
-            for _p in [self.gaussians._xyz, self.gaussians._features_dc,
-                       self.gaussians._opacity, self.gaussians._scaling,
-                       self.gaussians._rotation]:
-                if _p.requires_grad:
-                    _h = _p.register_hook(_make_hook(self._frozen_mask))
-                    self._freeze_hooks.append(_h)
+        # Sync frozen mask to gaussian_model for prune protection
+        self.gaussians._frozen_static_mask = self._frozen_mask
+        # Re-register gradient hooks every call (params replaced after densify/prune)
+        for _h in getattr(self, '_freeze_hooks', []):
+            _h.remove()
+        self._freeze_hooks = []
+        _fm = self._frozen_mask
+        def _make_hook(mask_ref):
+            def _hook(grad):
+                n = min(grad.shape[0], mask_ref.shape[0])
+                grad[:n][mask_ref[:n]] = 0
+                return grad
+            return _hook
+        for _p in [self.gaussians._xyz, self.gaussians._features_dc,
+                   self.gaussians._opacity, self.gaussians._scaling,
+                   self.gaussians._rotation]:
+            if _p.requires_grad:
+                _h = _p.register_hook(_make_hook(self._frozen_mask))
+                self._freeze_hooks.append(_h)
 
     def _analytic_geometry_step(self, vp):
         """Innovation-3: zero-backprop analytic position correction.
@@ -926,9 +932,12 @@ class BackEnd(mp.Process):
             # Track violation count per gaussian
             if not hasattr(self, '_ghost_count'):
                 self._ghost_count = torch.zeros(self.gaussians._xyz.shape[0], device="cuda")
-            if self._ghost_count.shape[0] < self.gaussians._xyz.shape[0]:
-                _pad = torch.zeros(self.gaussians._xyz.shape[0] - self._ghost_count.shape[0], device="cuda")
+            _N_cur = self.gaussians._xyz.shape[0]
+            if self._ghost_count.shape[0] < _N_cur:
+                _pad = torch.zeros(_N_cur - self._ghost_count.shape[0], device="cuda")
                 self._ghost_count = torch.cat([self._ghost_count, _pad])
+            elif self._ghost_count.shape[0] > _N_cur:
+                self._ghost_count = self._ghost_count[:_N_cur]
             _dy_ok_idx = _dy_idx[_ok]
             self._ghost_count[_dy_ok_idx[_ghost]] += 1
             # Prune after 2 consecutive violations
@@ -1051,35 +1060,38 @@ class BackEnd(mp.Process):
                 # Innovation-1: Active-Tile ROI crop (full-res, only high-residual area)
                 _active_tile = int(os.environ.get("FLOW4D_ACTIVE_TILE", "1"))
                 _use_crop = False
-                if _active_tile and _stream and hasattr(self, '_roi_box'):
-                    _rx, _ry, _rw, _rh = self._roi_box
-                    if _rw > 32 and _rh > 32 and (_rw < vp.image_width * 0.8 or _rh < vp.image_height * 0.8):
-                        from types import SimpleNamespace
-                        from gaussian_splatting.utils.graphics_utils import getProjectionMatrix2
-                        import math as _math
-                        _cxt, _cyt = vp.cx - _rx, vp.cy - _ry
-                        _P = getProjectionMatrix2(0.01, 100.0, _cxt, _cyt, vp.fx, vp.fy, _rw, _rh).to(vp.world_view_transform.device)
-                        _wvt = vp.world_view_transform
-                        _fpt = (_wvt.unsqueeze(0) @ _P.unsqueeze(0)).squeeze(0)
-                        _vp_c = SimpleNamespace(
-                            FoVx=2*_math.atan(_rw/(2*vp.fx)), FoVy=2*_math.atan(_rh/(2*vp.fy)),
-                            image_height=_rh, image_width=_rw,
-                            world_view_transform=_wvt,
-                            projection_matrix=_P, full_proj_transform=_fpt,
-                            camera_center=vp.camera_center,
-                            uid=vp.uid, time=vp.time,
-                            cam_rot_delta=getattr(vp, 'cam_rot_delta', None),
-                            cam_trans_delta=getattr(vp, 'cam_trans_delta', None))
-                        render_pkg = render(_vp_c, self.gaussians, self.pipeline_params,
-                                            self.background, dynamic=False, dx=dxyz,
-                                            ds=0, dr=0, do=None, dc=None, uid=vp.uid)
-                        gt_img = gt_img[:, _ry:_ry+_rh, _rx:_rx+_rw]
-                        _use_crop = True
+                if _active_tile and _stream:
+                    if not hasattr(self, '_roi_boxes'):
+                        self._roi_boxes = {}
+                    if vp.uid in self._roi_boxes:
+                        _rx, _ry, _rw, _rh = self._roi_boxes[vp.uid]
+                        if _rw > 48 and _rh > 48 and (_rw < vp.image_width * 0.8 or _rh < vp.image_height * 0.8):
+                            from types import SimpleNamespace
+                            from gaussian_splatting.utils.graphics_utils import getProjectionMatrix2
+                            import math as _math
+                            _cxt, _cyt = vp.cx - _rx, vp.cy - _ry
+                            _P = getProjectionMatrix2(0.01, 100.0, _cxt, _cyt, vp.fx, vp.fy, _rw, _rh).transpose(0, 1).to(vp.world_view_transform.device)
+                            _wvt = vp.world_view_transform
+                            _fpt = (_wvt.unsqueeze(0) @ _P.unsqueeze(0)).squeeze(0)
+                            _vp_c = SimpleNamespace(
+                                FoVx=2*_math.atan(_rw/(2*vp.fx)), FoVy=2*_math.atan(_rh/(2*vp.fy)),
+                                image_height=_rh, image_width=_rw,
+                                world_view_transform=_wvt,
+                                projection_matrix=_P, full_proj_transform=_fpt,
+                                camera_center=vp.camera_center,
+                                uid=vp.uid, time=vp.time,
+                                cam_rot_delta=getattr(vp, 'cam_rot_delta', None),
+                                cam_trans_delta=getattr(vp, 'cam_trans_delta', None))
+                            render_pkg = render(_vp_c, self.gaussians, self.pipeline_params,
+                                                self.background, dynamic=False, dx=dxyz,
+                                                ds=0, dr=0, do=None, dc=None, uid=vp.uid)
+                            gt_img = gt_img[:, _ry:_ry+_rh, _rx:_rx+_rw]
+                            _use_crop = True
                 if not _use_crop:
                     render_pkg = render(vp, self.gaussians, self.pipeline_params,
                                         self.background, dynamic=False, dx=dxyz,
                                         ds=0, dr=0, do=None, dc=None, uid=vp.uid)
-                    # Compute ROI from residual for next iterations
+                    # Compute per-viewpoint ROI from residual for next replay pass
                     if _active_tile and _stream:
                         with torch.no_grad():
                             _res = (gt_img - render_pkg["render"]).abs().mean(dim=0)  # [H,W]
@@ -1098,13 +1110,15 @@ class BackEnd(mp.Process):
                                 # Pad 16px margin
                                 _rx = max(0, _rx - 16); _ry = max(0, _ry - 16)
                                 _rw = min(_W - _rx, _rw + 32); _rh = min(_H - _ry, _rh + 32)
-                                self._roi_box = (_rx, _ry, _rw, _rh)
+                                self._roi_boxes[vp.uid] = (_rx, _ry, _rw, _rh)
                             else:
-                                self._roi_box = (0, 0, _W, _H)
+                                self._roi_boxes[vp.uid] = (0, 0, _W, _H)
                 _rendered = render_pkg["render"]
                 if _stream:
                     # Full loss matching color_refinement: L1 + SSIM + depth
-                    _mask = getattr(vp, 'motion_mask', None)
+                    # Bug-fix: offset model uses full-image supervision (mask=None)
+                    # to avoid zero-gradient on dynamic gaussians (86% of points).
+                    _mask = None
                     if _use_crop and _mask is not None:
                         _mask = _mask[_ry:_ry+_rh, _rx:_rx+_rw]
                     Ll1 = l1_loss(_rendered, gt_img, mask=_mask)
@@ -1190,7 +1204,8 @@ class BackEnd(mp.Process):
         _active_view = int(os.environ.get("FLOW4D_ACTIVE_VIEW", "1")) >= 1
         _active_thr = float(os.environ.get("FLOW4D_ACTIVE_THR", "0.02"))
         _view_residual = {}  # uid -> last photometric L1
-        _map_subsample = int(os.environ.get("FLOW4D_MAP_SUBSAMPLE", "1")) >= 1
+        _map_subsample = int(os.environ.get("FLOW4D_MAP_SUBSAMPLE", "0")) >= 1
+        _ba_keep = int(os.environ.get("FLOW4D_BA_KEEP", "1"))  # newest N kf always in BA
 
         for i in range(iters):
             if _cap_ms is not None and (time.time() - _cap_t0) * 1000.0 > _cap_ms:
@@ -1231,7 +1246,7 @@ class BackEnd(mp.Process):
             for cam_idx in range(len(self.viewpoint_stack)):
                 viewpoint = self.viewpoint_stack[cam_idx]
                 # A1: subsample — after first full iter, only newest kf (cam_idx==0)
-                if _map_subsample and i > 0 and cam_idx > 0:
+                if _map_subsample and i > 0 and cam_idx >= _ba_keep:
                     continue
                 # Direction-2: Residual-Driven Active View Sampling.
                 # Skip converged viewpoints in later iterations; always
