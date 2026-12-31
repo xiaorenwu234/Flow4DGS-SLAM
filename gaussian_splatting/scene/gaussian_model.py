@@ -703,7 +703,7 @@ class GaussianModel:
         )
 
         # Innovation-1: Analytic normal-aligned disk birth (FLOW4D_ANALYTIC_BIRTH=1)
-        if int(os.environ.get("FLOW4D_ANALYTIC_BIRTH", "0")) and new_xyz.shape[0] > 0 and ui is not None:
+        if int(os.environ.get("FLOW4D_ANALYTIC_BIRTH", "1")) and new_xyz.shape[0] > 0 and ui is not None:
             _N = fused_point_cloud.shape[0]
             # Compute surface normals from depth 3x3 finite differences
             _dm = depth_m  # HxW float32

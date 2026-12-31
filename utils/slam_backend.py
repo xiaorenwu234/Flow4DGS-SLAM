@@ -524,7 +524,7 @@ class BackEnd(mp.Process):
         if self.insertion and flow_back is not None:
             new_mask = self.insertion_mask(viewpoint, flow_back, closest_frame)
             # Innovation-1: hw_cost information-deficit birth gate
-            _hw_birth = int(os.environ.get("FLOW4D_HW_BIRTH_GATE", "0"))
+            _hw_birth = int(os.environ.get("FLOW4D_HW_BIRTH_GATE", "1"))
             if _hw_birth > 0 and new_mask is not None and closest_frame is not None:
                 from utils.camera_utils import _ofa_session
                 _img = viewpoint.original_image
@@ -785,7 +785,7 @@ class BackEnd(mp.Process):
         """Method-2: freeze mature static gaussians outside active window.
         FLOW4D_FREEZE_STATIC=1: register grad hooks to zero gradients for old
         converged static points. They still render but cannot be corrupted."""
-        if not int(os.environ.get("FLOW4D_FREEZE_STATIC", "0")):
+        if not int(os.environ.get("FLOW4D_FREEZE_STATIC", "1")):
             return
         if not hasattr(self.gaussians, 'unique_kfIDs') or not hasattr(self.gaussians, 'dygs'):
             return
@@ -828,7 +828,7 @@ class BackEnd(mp.Process):
         """Innovation-3: zero-backprop analytic position correction.
         Uses rendered depth vs GT depth to shift gaussians along viewing rays.
         FLOW4D_ANALYTIC_GEO=1: replaces first N gradient steps with closed-form."""
-        if not int(os.environ.get("FLOW4D_ANALYTIC_GEO", "0")):
+        if not int(os.environ.get("FLOW4D_ANALYTIC_GEO", "1")):
             return
         if not hasattr(vp, 'depth') or vp.depth is None:
             return
@@ -880,7 +880,7 @@ class BackEnd(mp.Process):
         """Innovation-4: depth-order violation ghost stripping.
         Prune dynamic gaussians that occlude static pixels with wrong depth.
         FLOW4D_GHOST_STRIP=1: zero extra render, uses micro_map's render."""
-        if not int(os.environ.get("FLOW4D_GHOST_STRIP", "0")):
+        if not int(os.environ.get("FLOW4D_GHOST_STRIP", "1")):
             return
         if not hasattr(vp, 'depth') or vp.depth is None:
             return
@@ -1004,7 +1004,7 @@ class BackEnd(mp.Process):
             return
         from gaussian_splatting.utils.loss_utils import l1_loss, ssim
         import random
-        _stream = int(os.environ.get("FLOW4D_STREAM_REPLAY", "0"))
+        _stream = int(os.environ.get("FLOW4D_STREAM_REPLAY", "1"))
         valid_kfs = []
         for frame_idx in self.current_window:
             if frame_idx not in self.viewpoints:
@@ -1049,7 +1049,7 @@ class BackEnd(mp.Process):
                 self.gaussians.optimizer.zero_grad(set_to_none=True)
                 dxyz = self.gaussians.get_delta_xyz(kf_idx)
                 # Innovation-1: Active-Tile ROI crop (full-res, only high-residual area)
-                _active_tile = int(os.environ.get("FLOW4D_ACTIVE_TILE", "0"))
+                _active_tile = int(os.environ.get("FLOW4D_ACTIVE_TILE", "1"))
                 _use_crop = False
                 if _active_tile and _stream and hasattr(self, '_roi_box'):
                     _rx, _ry, _rw, _rh = self._roi_box
@@ -1187,10 +1187,10 @@ class BackEnd(mp.Process):
         # to the 'offset' model where loss_network==0 (no shared deform graph
         # needs retain_graph). Off by default => official path byte-identical.
         _map_accum = os.environ.get("FLOW4D_MAP_ACCUM", "0") == "1" and self.dynamic_model == 'offset'
-        _active_view = int(os.environ.get("FLOW4D_ACTIVE_VIEW", "0")) >= 1
+        _active_view = int(os.environ.get("FLOW4D_ACTIVE_VIEW", "1")) >= 1
         _active_thr = float(os.environ.get("FLOW4D_ACTIVE_THR", "0.02"))
         _view_residual = {}  # uid -> last photometric L1
-        _map_subsample = int(os.environ.get("FLOW4D_MAP_SUBSAMPLE", "0")) >= 1
+        _map_subsample = int(os.environ.get("FLOW4D_MAP_SUBSAMPLE", "1")) >= 1
 
         for i in range(iters):
             if _cap_ms is not None and (time.time() - _cap_t0) * 1000.0 > _cap_ms:
@@ -1420,7 +1420,7 @@ class BackEnd(mp.Process):
                     closest_keyframe = self.find_closest_keyframe(viewpoint.uid)
                     if closest_keyframe is not None:
                         flow, flow_back = viewpoint.generate_flow(viewpoint.original_image.cuda(), self.viewpoints[closest_keyframe].original_image.cuda(), ds=self.flow_ds)
-                        if os.environ.get("FLOW4D_FLOW_SUP", "") == "sparse" and self.dynamic_model == 'offset':
+                        if os.environ.get("FLOW4D_FLOW_SUP", "sparse") == "sparse" and self.dynamic_model == 'offset':
                             # innovation-4 proxy: node-level projection alignment
                             # replaces both render_flow calls (and the dense
                             # flow_grad_loss, which needs dense maps -- disclosed).
@@ -1623,7 +1623,7 @@ class BackEnd(mp.Process):
                             
                             flow, flow_back = viewpoint.generate_flow(viewpoint.original_image.cuda(), self.viewpoints[closest_keyframe].original_image.cuda(), ds=self.flow_ds)
                             
-                            if os.environ.get("FLOW4D_FLOW_SUP", "") == "sparse" and self.dynamic_model == 'offset':
+                            if os.environ.get("FLOW4D_FLOW_SUP", "sparse") == "sparse" and self.dynamic_model == 'offset':
                                 # innovation-4: same node-level projection alignment
                                 # on the random-viewpoint path (was dense-only).
                                 d_xyz2 = self.gaussians.get_delta_xyz(self.gaussians.kf_list.index(self.viewpoints[closest_keyframe].uid))
@@ -1778,7 +1778,7 @@ class BackEnd(mp.Process):
                     update_gaussian = (i == iters - 5)
                 # Round-7: disable mid-mapping densification to prevent torch 1.13
                 # numel overflow (pruning resizes params while autograd graph alive).
-                if int(os.environ.get("FLOW4D_NO_MID_DENSIFY", "0")) >= 1:
+                if int(os.environ.get("FLOW4D_NO_MID_DENSIFY", "1")) >= 1:
                     update_gaussian = False 
 
                 if rm_initdy:
@@ -3065,7 +3065,7 @@ class BackEnd(mp.Process):
                     torch.cuda.empty_cache()
                     if not self._graceful_stop:
                         # A2: sync on count change, ack otherwise
-                        _sync_every = int(os.environ.get("FLOW4D_SYNC_EVERY", "0"))
+                        _sync_every = int(os.environ.get("FLOW4D_SYNC_EVERY", "5"))
                         if _sync_every > 0 and not _did_change_count:
                             # lightweight ack: no gaussian clone
                             _kf_poses = [(kf_idx, self.viewpoints[kf_idx].R.clone(), self.viewpoints[kf_idx].T.clone()) for kf_idx in self.current_window]

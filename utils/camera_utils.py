@@ -66,8 +66,8 @@ _REGION_NPY_CACHE = {}
 #   replaces RAFT where the photometric warp residual is small; whole-frame
 #   RAFT skip when the explained fraction exceeds FLOW4D_GATE_SKIP).
 # FLOW4D_SEG_EM: render-residual soft mask replaces YOLO prior + IRLS seg.
-_FLOW_GATE = os.environ.get("FLOW4D_FLOW_GATE", "0") == "1"
-_FLOW_GATE_MODE = int(os.environ.get("FLOW4D_FLOW_GATE", "0"))
+_FLOW_GATE = os.environ.get("FLOW4D_FLOW_GATE", "4") == "1"
+_FLOW_GATE_MODE = int(os.environ.get("FLOW4D_FLOW_GATE", "4"))
 _GATE_TAU = float(os.environ.get("FLOW4D_GATE_TAU", "0.06"))
 _GATE_SKIP = float(os.environ.get("FLOW4D_GATE_SKIP", "0.98"))
 # innovation-1 Step-2 (NVOFA ASIC arbitration, modes 3/4): hardware cost is

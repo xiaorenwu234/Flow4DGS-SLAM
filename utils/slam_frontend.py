@@ -216,7 +216,7 @@ class FrontEnd(mp.Process):
         self._seg_em_n = 0
         self._temporal_logodds = None  # Direction-1: persistent dynamic belief
         self._prev_dyn_mask = None  # Innovation B: prev frame dynamic silhouette
-        if os.environ.get("FLOW4D_SEG_EM", "0") != "0":
+        if os.environ.get("FLOW4D_SEG_EM", "2") != "0":
             atexit.register(self._dump_seg_em_iou)
 
     def _seg_em_mask(self, viewpoint, rp=None):
@@ -247,7 +247,7 @@ class FrontEnd(mp.Process):
         # Phase-2 full EM (FLOW4D_SEG_EM=2): alternate E-step (soft mask from
         # residual) and M-step (closed-form weighted exposure fit on confident
         # static pixels), 3 rounds; mode 1 = single E-step (Phase-1 proxy).
-        n_em = 3 if int(os.environ.get("FLOW4D_SEG_EM", "0")) >= 2 else 1
+        n_em = 3 if int(os.environ.get("FLOW4D_SEG_EM", "2")) >= 2 else 1
         s_exp, o_exp = 1.0, 0.0
         for em_it in range(n_em):
             render_corr = s_exp * rp["render"] + o_exp
@@ -269,7 +269,7 @@ class FrontEnd(mp.Process):
         # Innovation A: epistemic opacity gate — unmapped regions (opacity<0.8)
         # have huge RGB residual vs white background but are NOT dynamic.
         # Force static birth; deferred promotion handles true motion later.
-        if int(os.environ.get("FLOW4D_OPACITY_GATE", "0")) >= 1:
+        if int(os.environ.get("FLOW4D_OPACITY_GATE", "1")) >= 1:
             _opa = rp["opacity"].squeeze()
             _unmapped = (_opa < 0.8)
             dyn = dyn * (~_unmapped).float()
@@ -534,14 +534,14 @@ class FrontEnd(mp.Process):
         # mask and the tail median_depth/n_touched readout (identical call
         # form, GT pose fixed) -- removes the extra per-frame render.
         _em_rp = None
-        if self.flow_mask and int(os.environ.get("FLOW4D_SEG_EM", "0")) >= 1:
+        if self.flow_mask and int(os.environ.get("FLOW4D_SEG_EM", "2")) >= 1:
             with torch.no_grad():
                 _em_rp = render(
                     viewpoint, self.gaussians, self.pipeline_params, self.background,
                     dynamic=False, dx=None, ds=None, dr=None)
 
         if self.flow_mask:
-            if int(os.environ.get("FLOW4D_FLOW_GATE", "0")) >= 1:
+            if int(os.environ.get("FLOW4D_FLOW_GATE", "4")) >= 1:
                 flow_back = viewpoint.generate_flow_gated(
                     viewpoint.original_image.cuda(), prev.original_image.cuda(), prev)
             else:
@@ -549,7 +549,7 @@ class FrontEnd(mp.Process):
                     viewpoint.original_image.cuda(), prev.original_image.cuda(),
                     tracking=True)
             depth_tensor = torch.from_numpy(viewpoint.depth).cuda().squeeze().type(torch.float32)
-            if int(os.environ.get("FLOW4D_SEG_EM", "0")) >= 1:
+            if int(os.environ.get("FLOW4D_SEG_EM", "2")) >= 1:
                 flow_mask, _E, _pstat = self._seg_em_mask(viewpoint, rp=_em_rp)
             else:
                 results = segment_motion_parametric(
@@ -568,21 +568,21 @@ class FrontEnd(mp.Process):
             # Direction-1: Temporal Transport Evidence (FLOW4D_TEMPORAL_SEG=1).
             # Bayesian log-odds filter: warp prev dynamic belief via OFA flow,
             # accumulate evidence across frames. Only persistent motion survives.
-            if int(os.environ.get("FLOW4D_TEMPORAL_SEG", "0")) >= 1:
+            if int(os.environ.get("FLOW4D_TEMPORAL_SEG", "1")) >= 1:
                 flow_mask = self._temporal_evidence_filter(
                     viewpoint, flow_back, _pstat, flow_mask)
 
             # 大改1a: Geometric Static-Proof override (FLOW4D_STATIC_PROOF=1).
             # Multi-view sensor depth consistency forcibly reclaims static
             # pixels misclassified as dynamic by 2D residual.
-            if int(os.environ.get("FLOW4D_STATIC_PROOF", "0")) >= 1:
+            if int(os.environ.get("FLOW4D_STATIC_PROOF", "1")) >= 1:
                 _proof = self._static_proof_mask(viewpoint)
                 flow_mask = flow_mask & (~_proof)
 
             # Innovation B: Causal Disocclusion Carving.
             # Pixels that were inside prev dynamic silhouette but now have
             # opacity>=0.8 are newly-exposed static background, NOT dynamic.
-            if int(os.environ.get("FLOW4D_DISOCCLUSION", "0")) >= 1:
+            if int(os.environ.get("FLOW4D_DISOCCLUSION", "1")) >= 1:
                 if self._prev_dyn_mask is not None and _em_rp is not None:
                     H, W = flow_mask.shape
                     _pb = flow_back
@@ -601,7 +601,7 @@ class FrontEnd(mp.Process):
                 self._prev_dyn_mask = flow_mask.detach().clone()
 
             viewpoint.motion_mask = viewpoint.motion_mask & (~flow_mask)
-            if int(os.environ.get("FLOW4D_SEG_EM", "0")) >= 1:
+            if int(os.environ.get("FLOW4D_SEG_EM", "2")) >= 1:
                 self._seg_em_iou_update(viewpoint)
 
         if _em_rp is not None:
@@ -688,7 +688,7 @@ class FrontEnd(mp.Process):
             viewpoint.update_RT(prev.R, prev.T)
 
         # Innovation-4: NVOFA static-anchor PnP warm start (FLOW4D_PNP_TRACK=1)
-        if int(os.environ.get("FLOW4D_PNP_TRACK", "0")) and cur_frame_idx > 2:
+        if int(os.environ.get("FLOW4D_PNP_TRACK", "1")) and cur_frame_idx > 2:
             self._pnp_warm_start(viewpoint, prev, cur_frame_idx)
 
         opt_params = []
@@ -735,7 +735,7 @@ class FrontEnd(mp.Process):
                 render_pkg = render(
                     viewpoint, self.gaussians, self.pipeline_params, self.background, dynamic=False, dx=dxyz, ds=d_scale, dr=d_rot, mask=(self.gaussians.dygs==False))
 
-            if int(os.environ.get("FLOW4D_FLOW_GATE", "0")) >= 1:
+            if int(os.environ.get("FLOW4D_FLOW_GATE", "4")) >= 1:
                 flow_back = viewpoint.generate_flow_gated(
                     viewpoint.original_image.cuda(), prev.original_image.cuda(), prev)
             else:
@@ -744,7 +744,7 @@ class FrontEnd(mp.Process):
             
             depth_tensor = torch.from_numpy(viewpoint.depth).cuda().squeeze().type(torch.float32)
             H, W = depth_tensor.shape
-            if int(os.environ.get("FLOW4D_SEG_EM", "0")) >= 1:
+            if int(os.environ.get("FLOW4D_SEG_EM", "2")) >= 1:
                 flow_mask, E_em, _ = self._seg_em_mask(viewpoint)
                 # results-compatible dict for the downstream flow_cam/save
                 # branches; xi is recomputed by fit_twist_weighted below.
@@ -766,7 +766,7 @@ class FrontEnd(mp.Process):
             flow_mask = results['mask_bool']
             
             viewpoint.motion_mask = viewpoint.motion_mask & (~flow_mask)
-            if int(os.environ.get("FLOW4D_SEG_EM", "0")) >= 1:
+            if int(os.environ.get("FLOW4D_SEG_EM", "2")) >= 1:
                 self._seg_em_iou_update(viewpoint)
 
             rigid_flow = results['rigid_flow_out'].permute(1,2,0)
@@ -891,7 +891,7 @@ class FrontEnd(mp.Process):
         n_track = self.tracking_itr_num
         if _gn_pose:
             n_track = int(os.environ.get("FLOW4D_POSE_ITERS", "40"))
-        if int(os.environ.get("FLOW4D_PNP_TRACK", "0")):
+        if int(os.environ.get("FLOW4D_PNP_TRACK", "1")):
             n_track = int(os.environ.get("FLOW4D_PNP_ITERS", "8"))
 
         for tracking_itr in range(n_track):
