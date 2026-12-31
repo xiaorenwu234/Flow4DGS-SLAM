@@ -782,17 +782,229 @@ class BackEnd(mp.Process):
         return l1_loss(samp_b, tgt_b) + l1_loss(samp_f, tgt_f)
 
     def _freeze_converged_static(self):
-        # innovation-5 dual-clock ROLLED BACK after Phase-1 A/B (av2 dPSNR
-        # -1.18 dB < -0.45). Kept as a no-op tombstone; see report_innov.md.
-        return
+        """Method-2: freeze mature static gaussians outside active window.
+        FLOW4D_FREEZE_STATIC=1: register grad hooks to zero gradients for old
+        converged static points. They still render but cannot be corrupted."""
+        if not int(os.environ.get("FLOW4D_FREEZE_STATIC", "0")):
+            return
+        if not hasattr(self.gaussians, 'unique_kfIDs') or not hasattr(self.gaussians, 'dygs'):
+            return
+        _cur = max(self.gaussians.kf_list) if self.gaussians.kf_list else 0
+        _mature_age = int(os.environ.get("FLOW4D_FREEZE_AGE", str(5 * self.window_size)))
+        _static = ~self.gaussians.dygs
+        _old = self.gaussians.unique_kfIDs.to(_static.device) < (_cur - _mature_age)
+        _freeze_mask = _static & _old
+        _n_freeze = int(_freeze_mask.sum())
+        if _n_freeze == 0:
+            return
+        if not hasattr(self, '_frozen_mask'):
+            self._frozen_mask = torch.zeros(self.gaussians._xyz.shape[0], dtype=torch.bool, device=self.gaussians._xyz.device)
+            self._freeze_hooks = []
+        # Resize if gaussians grew (densification)
+        if self._frozen_mask.shape[0] < _freeze_mask.shape[0]:
+            _pad = torch.zeros(_freeze_mask.shape[0] - self._frozen_mask.shape[0], dtype=torch.bool, device=_freeze_mask.device)
+            self._frozen_mask = torch.cat([self._frozen_mask, _pad])
+        _new_freeze = _freeze_mask & ~self._frozen_mask[:_freeze_mask.shape[0]]
+        if int(_new_freeze.sum()) == 0:
+            return
+        self._frozen_mask[:_freeze_mask.shape[0]] = self._frozen_mask[:_freeze_mask.shape[0]] | _new_freeze
+        # Register persistent gradient hooks (only once per parameter)
+        if not self._freeze_hooks:
+            _fm = self._frozen_mask
+            def _make_hook(mask_ref):
+                def _hook(grad):
+                    n = min(grad.shape[0], mask_ref.shape[0])
+                    grad[:n][mask_ref[:n]] = 0
+                    return grad
+                return _hook
+            for _p in [self.gaussians._xyz, self.gaussians._features_dc,
+                       self.gaussians._opacity, self.gaussians._scaling,
+                       self.gaussians._rotation]:
+                if _p.requires_grad:
+                    _h = _p.register_hook(_make_hook(self._frozen_mask))
+                    self._freeze_hooks.append(_h)
+
+    def _analytic_geometry_step(self, vp):
+        """Innovation-3: zero-backprop analytic position correction.
+        Uses rendered depth vs GT depth to shift gaussians along viewing rays.
+        FLOW4D_ANALYTIC_GEO=1: replaces first N gradient steps with closed-form."""
+        if not int(os.environ.get("FLOW4D_ANALYTIC_GEO", "0")):
+            return
+        if not hasattr(vp, 'depth') or vp.depth is None:
+            return
+        with torch.no_grad():
+            _kf_idx = None
+            for ki, kf_uid in enumerate(self.gaussians.kf_list):
+                if kf_uid == vp.uid:
+                    _kf_idx = ki
+                    break
+            if _kf_idx is None:
+                return
+            dxyz = self.gaussians.get_delta_xyz(_kf_idx)
+            render_pkg = render(vp, self.gaussians, self.pipeline_params,
+                                self.background, dynamic=False, dx=dxyz,
+                                ds=0, dr=0, do=None, dc=None, uid=vp.uid)
+            _rdepth = render_pkg["depth"]  # [1,H,W]
+            _gt_d = torch.from_numpy(vp.depth).float().cuda()[None]  # [1,H,W]
+            _valid = (_gt_d > 0.01) & (_rdepth > 0.01)
+            _depth_err = (_gt_d - _rdepth) * _valid  # positive = gaussians too far
+            # Only correct where error is significant but not extreme
+            _sig = (_depth_err.abs() > 0.02) & (_depth_err.abs() < 0.5)
+            if _sig.sum() < 10:
+                return
+            # Get visibility: which gaussians are visible from this view
+            _vis = render_pkg.get("visibility_filter", None)
+            if _vis is None:
+                return
+            # Project gaussian centers to image, sample depth error
+            _xyz = self.gaussians.get_xyz[_vis]  # (M,3)
+            _W2C = vp.world_view_transform.cuda()  # (4,4)
+            _R = _W2C[:3, :3].T  # world->cam rotation
+            _t = _W2C[:3, 3]
+            _pts_c = (_xyz @ _R.T) + _t
+            _z = _pts_c[:, 2].clamp(min=0.1)
+            _u = (vp.fx * _pts_c[:, 0] / _z + vp.cx).long().clamp(0, vp.image_width - 1)
+            _v = (vp.fy * _pts_c[:, 1] / _z + vp.cy).long().clamp(0, vp.image_height - 1)
+            _err_at_g = _depth_err[0, _v, _u]  # (M,)
+            _mask_g = _sig[0, _v, _u]
+            if _mask_g.sum() < 5:
+                return
+            # Shift along viewing ray: dx_world = R_wc @ [0,0,dz]
+            _dz = _err_at_g[_mask_g] * 0.3  # damping factor eta=0.3
+            _shift_cam = torch.zeros_like(_xyz[_mask_g])
+            _shift_cam[:, 2] = _dz
+            _shift_world = _shift_cam @ _R  # cam->world (R is world->cam, so @ R = transpose)
+            self.gaussians._xyz.data[_vis][_mask_g] += _shift_world
+
+    def _ghost_strip(self, vp):
+        """Innovation-4: depth-order violation ghost stripping.
+        Prune dynamic gaussians that occlude static pixels with wrong depth.
+        FLOW4D_GHOST_STRIP=1: zero extra render, uses micro_map's render."""
+        if not int(os.environ.get("FLOW4D_GHOST_STRIP", "0")):
+            return
+        if not hasattr(vp, 'depth') or vp.depth is None:
+            return
+        if not hasattr(vp, 'motion_mask') or vp.motion_mask is None:
+            return
+        with torch.no_grad():
+            _static_mask = ~vp.motion_mask  # pixels judged static
+            _gt_d = torch.from_numpy(vp.depth).float().cuda()
+            # Check dynamic gaussians: project to image, compare depth
+            _dy_idx = torch.nonzero(self.gaussians.dygs, as_tuple=False).squeeze(1)
+            if _dy_idx.numel() == 0:
+                return
+            # Use deformed position (base + delta) for current time
+            _kf_idx = None
+            for ki, kf_uid in enumerate(self.gaussians.kf_list):
+                if kf_uid == vp.uid:
+                    _kf_idx = ki
+                    break
+            _dy_xyz = self.gaussians.get_xyz[_dy_idx]
+            if _kf_idx is not None:
+                _dxyz_all = self.gaussians.get_delta_xyz(_kf_idx)
+                if _dxyz_all is not None and _dxyz_all.shape[0] == _dy_idx.shape[0]:
+                    _dy_xyz = _dy_xyz + _dxyz_all
+            _W2C = vp.world_view_transform.cuda()
+            _R = _W2C[:3, :3].T
+            _t = _W2C[:3, 3]
+            _pts_c = (_dy_xyz @ _R.T) + _t
+            _z = _pts_c[:, 2]
+            _valid_z = _z > 0.1
+            _u = (vp.fx * _pts_c[:, 0] / _z.clamp(min=0.1) + vp.cx).long()
+            _v = (vp.fy * _pts_c[:, 1] / _z.clamp(min=0.1) + vp.cy).long()
+            _in_bounds = (_u >= 0) & (_u < vp.image_width) & (_v >= 0) & (_v < vp.image_height)
+            _ok = _valid_z & _in_bounds
+            if _ok.sum() == 0:
+                return
+            _u_ok, _v_ok, _z_ok = _u[_ok], _v[_ok], _z[_ok]
+            _is_static_px = _static_mask[_v_ok, _u_ok]
+            _gt_at = _gt_d[_v_ok, _u_ok]
+            # Ghost: dynamic gaussian closer than GT depth at a STATIC pixel
+            _ghost = _is_static_px & (_gt_at > 0.01) & (_z_ok < _gt_at - 0.15)
+            if _ghost.sum() < 3:
+                return
+            # Track violation count per gaussian
+            if not hasattr(self, '_ghost_count'):
+                self._ghost_count = torch.zeros(self.gaussians._xyz.shape[0], device="cuda")
+            if self._ghost_count.shape[0] < self.gaussians._xyz.shape[0]:
+                _pad = torch.zeros(self.gaussians._xyz.shape[0] - self._ghost_count.shape[0], device="cuda")
+                self._ghost_count = torch.cat([self._ghost_count, _pad])
+            _dy_ok_idx = _dy_idx[_ok]
+            self._ghost_count[_dy_ok_idx[_ghost]] += 1
+            # Prune after 2 consecutive violations
+            _prune_dy = self._ghost_count[_dy_idx] >= 2
+            if _prune_dy.sum() > 0:
+                _full_mask = torch.zeros(self.gaussians._xyz.shape[0], dtype=torch.bool, device="cuda")
+                _full_mask[_dy_idx[_prune_dy]] = True
+                self.gaussians.prune_points(_full_mask)
+                self._ghost_count = self._ghost_count[~_full_mask]
+                # Sync frozen mask after pruning
+                if hasattr(self, '_frozen_mask') and self._frozen_mask.shape[0] == _full_mask.shape[0]:
+                    self._frozen_mask = self._frozen_mask[~_full_mask]
+
+    def _analytic_color_update(self, vp, render_pkg, kf_idx):
+        """Innovation-A: Zero-backprop Gauss-Seidel color projection.
+        Rendered color is LINEAR in SH DC. One forward render + scatter update
+        replaces dozens of Adam color gradient steps. FLOW4D_ANALYTIC_COLOR=1."""
+        if not int(os.environ.get("FLOW4D_ANALYTIC_COLOR", "0")):
+            return
+        with torch.no_grad():
+            _rendered = render_pkg["render"]  # [3,H,W]
+            _gt = vp.original_image
+            if not _gt.is_cuda:
+                _gt = _gt.cuda()
+            _residual = _gt - _rendered  # [3,H,W] RGB residual
+            _vis = render_pkg.get("visibility_filter", None)
+            if _vis is None or _vis.sum() < 10:
+                return
+            # Project visible gaussian centers to image
+            _xyz = self.gaussians.get_xyz[_vis]
+            _W2C = vp.world_view_transform.cuda()
+            _R = _W2C[:3, :3].T
+            _t = _W2C[:3, 3]
+            _pts_c = (_xyz @ _R.T) + _t
+            _z = _pts_c[:, 2].clamp(min=0.1)
+            _H, _W = _residual.shape[1], _residual.shape[2]
+            _u = (vp.fx * _pts_c[:, 0] / _z + vp.cx).long().clamp(0, _W - 1)
+            _v = (vp.fy * _pts_c[:, 1] / _z + vp.cy).long().clamp(0, _H - 1)
+            # Sample residual at each gaussian's projected pixel
+            _r_at_g = _residual[:, _v, _u].T  # (M,3)
+            # Damped update: eta=0.5, convert RGB->SH_DC (C0=0.28209479177387814)
+            _C0 = 0.28209479177387814
+            _eta = float(os.environ.get("FLOW4D_COLOR_ETA", "0.5"))
+            _delta_sh = _r_at_g * _C0 * _eta
+            # Only update where residual is meaningful (avoid noise amplification)
+            _mag = _r_at_g.abs().mean(dim=1)
+            _active = _mag > 0.005  # skip near-zero residual
+            if _active.sum() == 0:
+                return
+            # Innovation-D: protect occluded static gaussians from color wash
+            _protect = torch.zeros(_vis.sum(), dtype=torch.bool, device="cuda")
+            if int(os.environ.get("FLOW4D_OCCLUSION_IMMUNE", "0")):
+                _dygs_vis = self.gaussians.dygs[_vis]
+                _static_vis = ~_dygs_vis
+                # Static gaussians behind dynamic ones at same pixel are occluded
+                if hasattr(vp, 'motion_mask') and vp.motion_mask is not None:
+                    _is_dynamic_px = vp.motion_mask[_v, _u]
+                    _protect = _static_vis & _is_dynamic_px
+            _update_mask = _active & ~_protect
+            if _update_mask.sum() == 0:
+                return
+            # Scatter update to _features_dc (shape [N,1,3])
+            _vis_idx = torch.nonzero(_vis, as_tuple=False).squeeze(1)
+            _target_idx = _vis_idx[_update_mask]
+            self.gaussians._features_dc.data[_target_idx, 0, :] += _delta_sh[_update_mask]
 
     def _micro_map(self, iters=2):
         """Plan B: lightweight micro-mapping. Single random view per iter,
-        no densification/pruning/flow. Amortizes mapping across frames."""
+        no densification/pruning/flow. Amortizes mapping across frames.
+        FLOW4D_STREAM_REPLAY=1: global residual replay + SSIM + depth loss
+        (eliminates need for offline color_refinement)."""
         if not hasattr(self, 'current_window') or len(self.current_window) == 0:
             return
-        from gaussian_splatting.utils.loss_utils import l1_loss
+        from gaussian_splatting.utils.loss_utils import l1_loss, ssim
         import random
+        _stream = int(os.environ.get("FLOW4D_STREAM_REPLAY", "0"))
         valid_kfs = []
         for frame_idx in self.current_window:
             if frame_idx not in self.viewpoints:
@@ -806,25 +1018,113 @@ class BackEnd(mp.Process):
                     break
         if not valid_kfs:
             return
+        # Innovation-3: analytic geometry correction (zero backprop)
+        _latest_vp = self.viewpoints[valid_kfs[0][0]]
+        self._analytic_geometry_step(_latest_vp)
+        # Innovation-4: ghost stripping
+        self._ghost_strip(_latest_vp)
+        # Method-1: build global replay pool (all historical kfs)
+        _replay_pool = []
+        if _stream:
+            for ki, kf_uid in enumerate(self.gaussians.kf_list):
+                if kf_uid in self.viewpoints:
+                    vp = self.viewpoints[kf_uid]
+                    if hasattr(vp, 'original_image') and vp.original_image is not None:
+                        _replay_pool.append((kf_uid, ki))
         for _ in range(iters):
-            # 50% latest kf, 50% random from window
-            if random.random() < 0.5:
-                frame_idx, kf_idx = valid_kfs[0]  # newest first
+            if _stream and _replay_pool:
+                # 1 local (latest) + 1 global replay per iter
+                _choices = [valid_kfs[0], random.choice(_replay_pool)]
             else:
-                frame_idx, kf_idx = random.choice(valid_kfs)
-            vp = self.viewpoints[frame_idx]
-            gt_img = vp.original_image
-            if not gt_img.is_cuda:
-                gt_img = gt_img.cuda()
-            self.gaussians.optimizer.zero_grad(set_to_none=True)
-            dxyz = self.gaussians.get_delta_xyz(kf_idx)
-            render_pkg = render(vp, self.gaussians, self.pipeline_params,
-                                self.background, dynamic=False, dx=dxyz,
-                                ds=0, dr=0, do=None, dc=None, uid=vp.uid)
-            loss = l1_loss(render_pkg["render"], gt_img)
-            if loss.requires_grad:
-                loss.backward()
-                self.gaussians.optimizer.step()
+                # original: 50% latest kf, 50% random from window
+                if random.random() < 0.5:
+                    _choices = [valid_kfs[0]]
+                else:
+                    _choices = [random.choice(valid_kfs)]
+            for frame_idx, kf_idx in _choices:
+                vp = self.viewpoints[frame_idx]
+                gt_img = vp.original_image
+                if not gt_img.is_cuda:
+                    gt_img = gt_img.cuda()
+                self.gaussians.optimizer.zero_grad(set_to_none=True)
+                dxyz = self.gaussians.get_delta_xyz(kf_idx)
+                # Innovation-1: Active-Tile ROI crop (full-res, only high-residual area)
+                _active_tile = int(os.environ.get("FLOW4D_ACTIVE_TILE", "0"))
+                _use_crop = False
+                if _active_tile and _stream and hasattr(self, '_roi_box'):
+                    _rx, _ry, _rw, _rh = self._roi_box
+                    if _rw > 32 and _rh > 32 and (_rw < vp.image_width * 0.8 or _rh < vp.image_height * 0.8):
+                        from types import SimpleNamespace
+                        from gaussian_splatting.utils.graphics_utils import getProjectionMatrix2
+                        import math as _math
+                        _cxt, _cyt = vp.cx - _rx, vp.cy - _ry
+                        _P = getProjectionMatrix2(0.01, 100.0, _cxt, _cyt, vp.fx, vp.fy, _rw, _rh).to(vp.world_view_transform.device)
+                        _wvt = vp.world_view_transform
+                        _fpt = (_wvt.unsqueeze(0) @ _P.unsqueeze(0)).squeeze(0)
+                        _vp_c = SimpleNamespace(
+                            FoVx=2*_math.atan(_rw/(2*vp.fx)), FoVy=2*_math.atan(_rh/(2*vp.fy)),
+                            image_height=_rh, image_width=_rw,
+                            world_view_transform=_wvt,
+                            projection_matrix=_P, full_proj_transform=_fpt,
+                            camera_center=vp.camera_center,
+                            uid=vp.uid, time=vp.time,
+                            cam_rot_delta=getattr(vp, 'cam_rot_delta', None),
+                            cam_trans_delta=getattr(vp, 'cam_trans_delta', None))
+                        render_pkg = render(_vp_c, self.gaussians, self.pipeline_params,
+                                            self.background, dynamic=False, dx=dxyz,
+                                            ds=0, dr=0, do=None, dc=None, uid=vp.uid)
+                        gt_img = gt_img[:, _ry:_ry+_rh, _rx:_rx+_rw]
+                        _use_crop = True
+                if not _use_crop:
+                    render_pkg = render(vp, self.gaussians, self.pipeline_params,
+                                        self.background, dynamic=False, dx=dxyz,
+                                        ds=0, dr=0, do=None, dc=None, uid=vp.uid)
+                    # Compute ROI from residual for next iterations
+                    if _active_tile and _stream:
+                        with torch.no_grad():
+                            _res = (gt_img - render_pkg["render"]).abs().mean(dim=0)  # [H,W]
+                            _H, _W = _res.shape
+                            _ts = 16
+                            _th, _tw = _H // _ts, _W // _ts
+                            _tiles = _res[:_th*_ts, :_tw*_ts].reshape(_th, _ts, _tw, _ts).mean(dim=(1,3))
+                            _thresh = _tiles.flatten().quantile(0.7)
+                            _hot = _tiles > _thresh
+                            if _hot.any():
+                                _ys, _xs = torch.nonzero(_hot, as_tuple=True)
+                                _rx = int(_xs.min()) * _ts
+                                _ry = int(_ys.min()) * _ts
+                                _rw = (int(_xs.max()) + 1) * _ts - _rx
+                                _rh = (int(_ys.max()) + 1) * _ts - _ry
+                                # Pad 16px margin
+                                _rx = max(0, _rx - 16); _ry = max(0, _ry - 16)
+                                _rw = min(_W - _rx, _rw + 32); _rh = min(_H - _ry, _rh + 32)
+                                self._roi_box = (_rx, _ry, _rw, _rh)
+                            else:
+                                self._roi_box = (0, 0, _W, _H)
+                _rendered = render_pkg["render"]
+                if _stream:
+                    # Full loss matching color_refinement: L1 + SSIM + depth
+                    _mask = getattr(vp, 'motion_mask', None)
+                    if _use_crop and _mask is not None:
+                        _mask = _mask[_ry:_ry+_rh, _rx:_rx+_rw]
+                    Ll1 = l1_loss(_rendered, gt_img, mask=_mask)
+                    loss = 0.8 * Ll1 + 0.2 * (1.0 - ssim(_rendered, gt_img, mask=_mask))
+                    _depth = render_pkg.get("depth", None)
+                    if _depth is not None and hasattr(vp, 'depth') and vp.depth is not None:
+                        _gt_d = torch.from_numpy(vp.depth).to(dtype=torch.float32, device=_depth.device)[None]
+                        if _use_crop:
+                            _gt_d = _gt_d[:, _ry:_ry+_rh, _rx:_rx+_rw]
+                        _dmask = (_gt_d > 0.01).view(*_depth.shape)
+                        if _mask is not None:
+                            _dmask = _mask.view(*_gt_d.shape) * _dmask
+                        loss = loss + 0.1 * torch.abs(_depth * _dmask - _gt_d * _dmask).mean()
+                else:
+                    loss = l1_loss(_rendered, gt_img)
+                if loss.requires_grad:
+                    loss.backward()
+                    self.gaussians.optimizer.step()
+                # Innovation-A+D: zero-backprop color projection (AFTER grad step)
+                self._analytic_color_update(vp, render_pkg, kf_idx)
 
     def map(self, current_window, prune=False, iters=1, dynamic_network=False, dynamic_render=False, rm_initdy=False):
         if len(current_window) == 0:
@@ -1624,7 +1924,17 @@ class BackEnd(mp.Process):
             
         flow_weights = self.config["Training"]["flow_loss"]
 
-        iteration_total = 1500
+        iteration_total = int(os.environ.get("FLOW4D_REFINE_ITERS", "1500"))
+        if iteration_total == 0:
+            print("4DGS-SLAM: color_refinement SKIPPED (FLOW4D_REFINE_ITERS=0)")
+            return
+        # Unfreeze all static gaussians for refinement (polish needs full access)
+        if hasattr(self, '_freeze_hooks') and self._freeze_hooks:
+            for _h in self._freeze_hooks:
+                _h.remove()
+            self._freeze_hooks = []
+            self._frozen_mask = torch.zeros_like(self._frozen_mask)
+            print("4DGS-SLAM: unfroze static gaussians for refinement")
         # grand (env-gated): per-viewpoint gradient accumulation for refinement.
         # Spring 1080p: 10 retained render/SSIM/flow autograd graphs per iter
         # OOM on 8GB; backward-per-viewpoint frees each graph immediately.
@@ -2700,6 +3010,7 @@ class BackEnd(mp.Process):
                         # the frontend on the shared 8GB card (hygiene only).
                         torch.cuda.empty_cache()
                         self.mapping_time.append(mapping_time)
+                        self._freeze_converged_static()
                         if not self._graceful_stop:
                             # Plan B: skip redundant prune=True render for RGB-D
                             # (monocular=False does no pruning, only wastes a full fwd+bwd)

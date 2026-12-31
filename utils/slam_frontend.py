@@ -614,6 +614,58 @@ class FrontEnd(mp.Process):
         self.median_depth = get_median_depth(render_pkg["depth"], render_pkg["opacity"])
         return render_pkg
 
+    def _pnp_warm_start(self, viewpoint, prev, cur_frame_idx):
+        """Innovation-4: PnP pose from static anchors + NVOFA flow.
+        Replaces blind copy-prev with closed-form 3D-2D alignment."""
+        import cv2
+        try:
+            from utils.camera_utils import _ofa_session
+            _H, _W = prev.image_height, prev.image_width
+            _sess = _ofa_session(_W, _H)
+            if _sess is None:
+                return
+            # Get forward flow (prev->cur) via OFA
+            _prev8 = (prev.original_image.clamp(0,1)*255).to(torch.uint8).permute(1,2,0).contiguous()
+            _cur8 = (viewpoint.original_image.clamp(0,1)*255).to(torch.uint8).permute(1,2,0).contiguous()
+            _flow_fwd, _cost = _sess.execute(_prev8, _cur8)  # forward: prev->cur
+            # Select static high-confidence anchors
+            _static = prev.motion_mask if hasattr(prev, 'motion_mask') and prev.motion_mask is not None else torch.ones(_H, _W, dtype=torch.bool, device='cuda')
+            _confident = _cost < 20
+            _valid_d = torch.from_numpy(prev.depth).float().cuda() > 0.1 if prev.depth is not None else torch.zeros(_H, _W, dtype=torch.bool, device='cuda')
+            _anchor_mask = _static & _confident & _valid_d
+            # Subsample ~200 anchors
+            _ys, _xs = torch.nonzero(_anchor_mask, as_tuple=True)
+            if _ys.numel() < 30:
+                return
+            _idx = torch.randperm(_ys.numel(), device='cuda')[:200]
+            _ay, _ax = _ys[_idx], _xs[_idx]
+            # Back-project to 3D world using prev pose
+            _d = torch.from_numpy(prev.depth).float().cuda()[_ay, _ax]
+            _fx, _fy, _cx, _cy = prev.fx, prev.fy, prev.cx, prev.cy
+            _xc = (_ax.float() - _cx) / _fx * _d
+            _yc = (_ay.float() - _cy) / _fy * _d
+            _pts_cam = torch.stack([_xc, _yc, _d], dim=1)  # (N,3) in prev cam
+            # Transform to world: p_world = R^T @ (p_cam - T)
+            _R_prev = prev.R.cuda()  # world->cam
+            _T_prev = prev.T.cuda()
+            _pts_world = (_pts_cam - _T_prev) @ _R_prev  # R^T via right-multiply
+            # 2D observations in current frame: prev pixel + forward flow
+            _flow_at = _flow_fwd[_ay, _ax]  # (N,2) dx,dy
+            _pts_2d_cur = torch.stack([_ax.float() + _flow_at[:,0], _ay.float() + _flow_at[:,1]], dim=1)
+            # Filter out-of-bounds
+            _in_b = (_pts_2d_cur[:,0] >= 0) & (_pts_2d_cur[:,0] < _W) & (_pts_2d_cur[:,1] >= 0) & (_pts_2d_cur[:,1] < _H)
+            if _in_b.sum() < 20:
+                return
+            _pts_world_np = _pts_world[_in_b].cpu().numpy().astype(np.float64)
+            _pts_2d_np = _pts_2d_cur[_in_b].cpu().numpy().astype(np.float64)
+            _K = np.array([[_fx, 0, _cx], [0, _fy, _cy], [0, 0, 1]], dtype=np.float64)
+            _ok, _rvec, _tvec, _inliers = cv2.solvePnPRansac(_pts_world_np, _pts_2d_np, _K, None, flags=cv2.SOLVEPNP_ITERATIVE, reprojectionError=3.0, iterationsCount=100)
+            if _ok:
+                _R_pnp, _ = cv2.Rodrigues(_rvec)
+                viewpoint.R = torch.from_numpy(_R_pnp).float().to(viewpoint.device)
+                viewpoint.T = torch.from_numpy(_tvec.flatten()).float().to(viewpoint.device)
+        except Exception:
+            pass  # fallback to copy-prev
 
     def tracking(self, cur_frame_idx, viewpoint, last_keyframe_idx):
         start_time = time.time()
@@ -634,7 +686,11 @@ class FrontEnd(mp.Process):
                                     step=self.use_every_n_frames)
         else:
             viewpoint.update_RT(prev.R, prev.T)
-        
+
+        # Innovation-4: NVOFA static-anchor PnP warm start (FLOW4D_PNP_TRACK=1)
+        if int(os.environ.get("FLOW4D_PNP_TRACK", "0")) and cur_frame_idx > 2:
+            self._pnp_warm_start(viewpoint, prev, cur_frame_idx)
+
         opt_params = []
         opt_params.append(
             {
@@ -835,6 +891,8 @@ class FrontEnd(mp.Process):
         n_track = self.tracking_itr_num
         if _gn_pose:
             n_track = int(os.environ.get("FLOW4D_POSE_ITERS", "40"))
+        if int(os.environ.get("FLOW4D_PNP_TRACK", "0")):
+            n_track = int(os.environ.get("FLOW4D_PNP_ITERS", "8"))
 
         for tracking_itr in range(n_track):
             render_pkg = render(

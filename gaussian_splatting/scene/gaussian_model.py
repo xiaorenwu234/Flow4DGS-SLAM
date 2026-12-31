@@ -702,6 +702,51 @@ class GaussianModel:
             0.5 * torch.ones((fused_point_cloud.shape[0], 1), dtype=torch.float, device="cuda")
         )
 
+        # Innovation-1: Analytic normal-aligned disk birth (FLOW4D_ANALYTIC_BIRTH=1)
+        if int(os.environ.get("FLOW4D_ANALYTIC_BIRTH", "0")) and new_xyz.shape[0] > 0 and ui is not None:
+            _N = fused_point_cloud.shape[0]
+            # Compute surface normals from depth 3x3 finite differences
+            _dm = depth_m  # HxW float32
+            _H, _W = _dm.shape
+            _dz_dx = np.zeros_like(_dm)
+            _dz_dy = np.zeros_like(_dm)
+            _dz_dx[:, 1:-1] = (_dm[:, 2:] - _dm[:, :-2]) / 2.0
+            _dz_dy[1:-1, :] = (_dm[2:, :] - _dm[:-2, :]) / 2.0
+            # Normal in camera space: n = (-dz/dx * fx, -dz/dy * fy, 1) normalized
+            _fx, _fy = float(cam.fx), float(cam.fy)
+            _nx = -_dz_dx * _fx / np.maximum(_dm, 0.1)
+            _ny = -_dz_dy * _fy / np.maximum(_dm, 0.1)
+            _nz = np.ones_like(_dm)
+            _norm = np.sqrt(_nx**2 + _ny**2 + _nz**2) + 1e-8
+            _nx /= _norm; _ny /= _norm; _nz /= _norm
+            # Sample normals at projected pixel locations
+            _ui_c = np.clip(ui[:_N], 0, _W - 1)
+            _vi_c = np.clip(vi[:_N], 0, _H - 1)
+            _n_cam = np.stack([_nx[_vi_c, _ui_c], _ny[_vi_c, _ui_c], _nz[_vi_c, _ui_c]], axis=-1)
+            # Transform normal to world space: n_world = R_wc @ n_cam
+            _Rwc = W2C[:3, :3].T  # W2C is world->cam, so transpose = cam->world
+            _n_world = (_n_cam @ _Rwc.T).astype(np.float32)
+            _n_world_t = torch.from_numpy(_n_world).cuda()
+            # Build quaternion that rotates z-axis [0,0,1] to surface normal
+            _z_axis = torch.tensor([0., 0., 1.], device="cuda").expand(_N, 3)
+            _cross = torch.cross(_z_axis, _n_world_t, dim=1)
+            _dot = (_z_axis * _n_world_t).sum(dim=1, keepdim=True)
+            _w = 1.0 + _dot  # half-angle quaternion
+            _quat = torch.cat([_w, _cross], dim=1)
+            _quat = _quat / (_quat.norm(dim=1, keepdim=True) + 1e-8)
+            # Handle anti-parallel case (normal ~ -z)
+            _anti = (_dot.squeeze() < -0.99)
+            if _anti.any():
+                _quat[_anti] = torch.tensor([0., 1., 0., 0.], device="cuda")
+            rots = _quat
+            # Anisotropic scale: flat disk (s_normal = 0.2 * s_tangent)
+            _base_scale = torch.log(torch.sqrt(dist2))[..., None]  # (N,1)
+            scales = torch.cat([_base_scale, _base_scale, _base_scale - 1.6], dim=1)  # z-axis thin
+            # Depth-confidence opacity: valid depth -> higher initial opacity
+            _d_at_pts = _dm[_vi_c, _ui_c]
+            _conf = np.clip(1.0 - _d_at_pts / 3.0, 0.3, 0.9).astype(np.float32)  # farther = less confident = lower opacity
+            opacities = inverse_sigmoid(torch.from_numpy(_conf).cuda().unsqueeze(1))
+
 
         # ------------------------ visualization (optional) ------------------------
         if visualize and new_xyz.shape[0] > 0 and (new_mask is not None):
