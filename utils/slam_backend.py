@@ -1028,7 +1028,7 @@ class BackEnd(mp.Process):
             if m.ndim == 3:
                 m = m.squeeze(0)
             mask_np = (m * 255).astype(np.uint8)
-        orb = cv2.ORB_create(nfeatures=300, scaleFactor=1.2, nlevels=4)
+        orb = cv2.ORB_create(nfeatures=800, scaleFactor=1.2, nlevels=4)
         kp, desc = orb.detectAndCompute(gray, mask_np)
         if desc is None or len(kp) < 20:
             return
@@ -1077,13 +1077,25 @@ class BackEnd(mp.Process):
             return
         edges = []  # (idx_i, idx_j, R_ij, t_ij, n_inliers)
         cur_pos = kf_indices.index(current_kf_idx) if current_kf_idx in kf_indices else len(kf_indices) - 1
-        # Match current against: adjacent (pos-1) + revisit (pos-15, pos-30)
+        # Match current against: adjacent + top-3 revisit by pose distance
         targets = []
         if cur_pos >= 1:
             targets.append(kf_indices[cur_pos - 1])  # adjacent
-        for gap in [15, 30]:
-            if cur_pos >= gap:
-                targets.append(kf_indices[cur_pos - gap])  # revisit
+        # Revisit: find kfs with |frame_gap|>=15, rank by translation distance
+        vp_cur = self.viewpoints.get(current_kf_idx)
+        if vp_cur is not None and cur_pos >= 15:
+            T_cur = vp_cur.T.detach().cpu().numpy()
+            candidates = []
+            for ki in range(max(0, cur_pos - 60), cur_pos - 14):
+                idx_c = kf_indices[ki]
+                vp_c = self.viewpoints.get(idx_c)
+                if vp_c is not None:
+                    dist = np.linalg.norm(vp_c.T.detach().cpu().numpy() - T_cur)
+                    candidates.append((dist, idx_c))
+            candidates.sort()
+            for _, idx_c in candidates[:3]:
+                if idx_c not in targets:
+                    targets.append(idx_c)
         bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
         for idx_j in targets:
             if idx_j not in self._pg_feat_cache:
@@ -1138,6 +1150,10 @@ class BackEnd(mp.Process):
                     edges.append((current_kf_idx, idx_j, best_R, best_t, best_inliers))
         n_adj = sum(1 for e in edges if abs(e[0] - e[1]) < 20)
         n_rev = len(edges) - n_adj
+        # Accumulate global edges
+        if not hasattr(self, '_pg_edges'):
+            self._pg_edges = []
+        self._pg_edges.extend(edges)
         if len(edges) < 2:
             Log(f"PGv3: only {len(edges)} edges (adj={n_adj}, rev={n_rev}), skip")
             return
@@ -1201,7 +1217,7 @@ class BackEnd(mp.Process):
             # p_w_new = R_new.T @ R_old @ p_w_old + R_new.T @ (T_old - T_new)
             dR_w = R_new.T @ R_old  # world-frame rotation delta
             dt_w = R_new.T @ (T_old - T_new)  # world-frame translation delta
-            kf_mask = (self.gaussians.unique_kfIDs == idx) & (~self.gaussians.dygs)
+            kf_mask = (self.gaussians.unique_kfIDs.to(self.gaussians.dygs.device) == idx) & (~self.gaussians.dygs)
             if kf_mask.any():
                 dR_t = torch.from_numpy(dR_w).float().to('cuda')
                 dt_t = torch.from_numpy(dt_w).float().to('cuda')

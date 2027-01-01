@@ -274,6 +274,18 @@ class FrontEnd(mp.Process):
             _unmapped = (_opa < 0.8)
             dyn = dyn * (~_unmapped).float()
             p_stat = torch.where(_unmapped, torch.ones_like(p_stat), p_stat)
+        # B2: Geometric foreground gate — dynamic birth requires sensor depth
+        # significantly closer than rendered static depth (>5cm).
+        # Pure RGB residual with consistent depth stays static.
+        if int(os.environ.get("FLOW4D_GEOM_DYN_GATE", "0")) >= 1:
+            _render_d = rp["depth"].squeeze()
+            _depth_diff = _render_d - gt_d  # positive = sensor closer (foreground)
+            _geom_fg = (_depth_diff > 0.05) & valid_d  # sensor >5cm closer
+            # Only keep dynamic where geometric foreground OR unmapped (new area)
+            _opa2 = rp["opacity"].squeeze()
+            _new_area = (_opa2 < 0.5)  # truly unmapped
+            dyn = dyn * (_geom_fg | _new_area).float()
+            p_stat = torch.where(_geom_fg | _new_area, p_stat, torch.ones_like(p_stat))
         return dyn > 0.5, E, p_stat
 
     def _seg_em_iou_update(self, viewpoint):
@@ -667,6 +679,78 @@ class FrontEnd(mp.Process):
         except Exception:
             pass  # fallback to copy-prev
 
+    def _sensor_geom_init(self, viewpoint, prev, cur_frame_idx):
+        """B1: Sensor Frame-to-Frame geometric initial pose.
+        Uses prev sensor RGB+depth + NVOFA (cost<20, static mask) → local 3D-2D PnP
+        → relative increment → compose with prev pose. No map, no clamp."""
+        import cv2
+        try:
+            from utils.camera_utils import _ofa_session
+            _H, _W = prev.image_height, prev.image_width
+            _sess = _ofa_session(_W, _H)
+            if _sess is None:
+                return False
+            _prev8 = (prev.original_image.clamp(0,1)*255).to(torch.uint8).permute(1,2,0).contiguous()
+            _cur8 = (viewpoint.original_image.clamp(0,1)*255).to(torch.uint8).permute(1,2,0).contiguous()
+            _flow_fwd, _cost = _sess.execute(_prev8, _cur8)
+            # Static + confident + valid depth
+            _static = prev.motion_mask if hasattr(prev, 'motion_mask') and prev.motion_mask is not None else torch.ones(_H, _W, dtype=torch.bool, device='cuda')
+            if _static.dim() == 3:
+                _static = _static.squeeze(0)
+            _anchor_mask = _static & (_cost < 20)
+            if prev.depth is not None:
+                _d_all = torch.from_numpy(prev.depth).float().cuda()
+                if _d_all.dim() == 3:
+                    _d_all = _d_all.squeeze(0)
+                _anchor_mask = _anchor_mask & (_d_all > 0.1) & (_d_all < 10.0)
+            _ys, _xs = torch.nonzero(_anchor_mask, as_tuple=True)
+            if _ys.numel() < 30:
+                return False
+            # Deterministic grid sample ~250
+            _stride = max(1, _ys.numel() // 250)
+            _idx = torch.arange(0, _ys.numel(), _stride, device='cuda')[:250]
+            _ay, _ax = _ys[_idx], _xs[_idx]
+            # Back-project to prev LOCAL camera coords (NO stored pose!)
+            _d = _d_all[_ay, _ax]
+            _fx, _fy, _cx, _cy = prev.fx, prev.fy, prev.cx, prev.cy
+            _pts_local = torch.stack([(_ax.float()-_cx)/_fx*_d, (_ay.float()-_cy)/_fy*_d, _d], dim=1)
+            # 2D in current frame
+            _flow_at = _flow_fwd[_ay, _ax]
+            _pts_2d = torch.stack([_ax.float()+_flow_at[:,0], _ay.float()+_flow_at[:,1]], dim=1)
+            _in_b = (_pts_2d[:,0]>=0)&(_pts_2d[:,0]<_W)&(_pts_2d[:,1]>=0)&(_pts_2d[:,1]<_H)
+            if _in_b.sum() < 20:
+                return False
+            _pts_local_np = _pts_local[_in_b].cpu().numpy().astype(np.float64)
+            _pts_2d_np = _pts_2d[_in_b].cpu().numpy().astype(np.float64)
+            _K = np.array([[_fx,0,_cx],[0,_fy,_cy],[0,0,1]], dtype=np.float64)
+            cv2.setRNGSeed(42)
+            _ok, _rvec, _tvec, _inliers = cv2.solvePnPRansac(
+                _pts_local_np, _pts_2d_np, _K, None,
+                flags=cv2.SOLVEPNP_ITERATIVE, reprojectionError=3.0,
+                iterationsCount=100, confidence=0.99)
+            if not _ok or _inliers is None or len(_inliers) < 20:
+                return False
+            # Refine on inliers
+            _inl = _inliers.flatten()
+            _ok2, _rvec, _tvec = cv2.solvePnP(
+                _pts_local_np[_inl], _pts_2d_np[_inl], _K, None,
+                _rvec, _tvec, useExtrinsicGuess=True, flags=cv2.SOLVEPNP_ITERATIVE)
+            _R_rel, _ = cv2.Rodrigues(_rvec)
+            _t_rel = _tvec.flatten()
+            # Compose: T_cur = T_rel @ T_prev (W2C convention: p_c = R@p_w + T)
+            _R_prev = prev.R.detach().cpu().numpy()
+            _T_prev = prev.T.detach().cpu().numpy()
+            _R_cur = _R_rel @ _R_prev
+            _T_cur = _R_rel @ _T_prev + _t_rel
+            # Sanity: reject if > 0.5m jump (sensor noise catastrophic)
+            if np.linalg.norm(_T_cur - _T_prev) > 0.5:
+                return False
+            viewpoint.R = torch.from_numpy(_R_cur).float().to(viewpoint.device)
+            viewpoint.T = torch.from_numpy(_T_cur).float().to(viewpoint.device)
+            return True
+        except Exception:
+            return False
+
     def _map_pnp_warm_start(self, viewpoint, prev, cur_frame_idx):
         """Innovation-1: Map-to-Frame absolute PnP anchoring.
         Render global static map -> NVOFA flow to current frame -> PnP.
@@ -753,25 +837,44 @@ class FrontEnd(mp.Process):
             return self._tracking_gt(viewpoint, prev)
 
         if int(os.environ.get("FLOW4D_GN_POSE", "0")) >= 1:
-            # innovation-5 pose proxy: constant-velocity warm-start instead of
-            # copy-prev (full analytical GN/LM is Phase 2).
             viewpoint.update_RT_vel(self.cameras, cur_frame_idx,
                                     step=self.use_every_n_frames)
         else:
             viewpoint.update_RT(prev.R, prev.T)
 
-        # Innovation-4: NVOFA static-anchor PnP warm start (FLOW4D_PNP_TRACK=1)
+        # B1: Sensor geometric initial (FLOW4D_GEOM_TRACK=1)
         _map_pnp_ok = False
         _fast = int(os.environ.get("FLOW4D_FAST", "0")) >= 1
-        if int(os.environ.get("FLOW4D_PNP_TRACK", "1")) and cur_frame_idx > 2:
+        _geom_track = int(os.environ.get("FLOW4D_GEOM_TRACK", "0")) >= 1
+        if _geom_track and cur_frame_idx > 2:
+            _geom_ok = self._sensor_geom_init(viewpoint, prev, cur_frame_idx)
+            # MapPnP: conditional soft fusion only if agrees within 3cm
             if cur_frame_idx > 20 and int(os.environ.get("FLOW4D_MAP_PNP", "1")):
-                # Map-to-Frame: absolute anchoring to global static map
+                _R_geom = viewpoint.R.clone()
+                _T_geom = viewpoint.T.clone()
+                _map_pnp_ok = self._map_pnp_warm_start(viewpoint, prev, cur_frame_idx)
+                if _map_pnp_ok:
+                    _dt_map = (viewpoint.T - _T_geom).norm().item()
+                    if _dt_map > 0.03:
+                        # Disagree > 3cm: revert to sensor geometric
+                        viewpoint.R = _R_geom
+                        viewpoint.T = _T_geom
+                        _map_pnp_ok = False
+                    else:
+                        # Soft fusion: 70% geometric + 30% map
+                        viewpoint.T = 0.7 * _T_geom + 0.3 * viewpoint.T
+                        _R_pnp_saved = viewpoint.R.clone()
+                        _T_pnp_saved = viewpoint.T.clone()
+                else:
+                    viewpoint.R = _R_geom
+                    viewpoint.T = _T_geom
+        elif int(os.environ.get("FLOW4D_PNP_TRACK", "1")) and cur_frame_idx > 2:
+            if cur_frame_idx > 20 and int(os.environ.get("FLOW4D_MAP_PNP", "1")):
                 _map_pnp_ok = self._map_pnp_warm_start(viewpoint, prev, cur_frame_idx)
                 if _map_pnp_ok:
                     _R_pnp_saved = viewpoint.R.clone()
                     _T_pnp_saved = viewpoint.T.clone()
             else:
-                # Frame-to-Frame: bootstrap before map is mature
                 self._pnp_warm_start(viewpoint, prev, cur_frame_idx)
 
         opt_params = []
