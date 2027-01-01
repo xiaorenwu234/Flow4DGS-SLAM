@@ -1082,6 +1082,24 @@ class FrontEnd(mp.Process):
                 ).squeeze(0).bool()
             n_track = 20  # more steps at 4× lower cost
 
+        # Fix-1: erode static mask (dilate dynamic 3px safety margin)
+        _erode_track = os.environ.get("FLOW4D_TRACK_ERODE", "0") == "1"
+        _pre_erode_mm = viewpoint.motion_mask
+        if _erode_track and viewpoint.motion_mask is not None:
+            with torch.no_grad():
+                # motion_mask: True=static. Invert→dilate dynamic→invert back
+                _mm_2d = viewpoint.motion_mask
+                if _mm_2d.dim() == 3:
+                    _mm_2d = _mm_2d.squeeze(0)
+                _dyn = (~_mm_2d).float().unsqueeze(0).unsqueeze(0)  # [1,1,H,W]
+                _dyn_dilated = torch.nn.functional.max_pool2d(_dyn, kernel_size=7, stride=1, padding=3)
+                _eroded_static = (_dyn_dilated.squeeze(0).squeeze(0) < 0.5)
+                viewpoint.motion_mask = _eroded_static
+
+        # Fix-2: two-phase LR schedule (first 8 steps 2×, last 12 steps 0.5×)
+        _lr_sched = os.environ.get("FLOW4D_TRACK_LR_SCHED", "0") == "1"
+        _base_lrs = [pg["lr"] for pg in pose_optimizer.param_groups]
+
         for tracking_itr in range(n_track):
             render_pkg = render(
                 viewpoint, self.gaussians, self.pipeline_params, self.background, dynamic=False, dx=dxyz, ds=d_scale, dr=d_rot, mask=(self.gaussians.dygs==False),)
@@ -1099,6 +1117,22 @@ class FrontEnd(mp.Process):
                     mask = None
 
 
+            # Fix-1b: depth outlier rejection (only after map established)
+            _depth_outlier_mask = None
+            if _erode_track and cur_frame_idx > 30:
+                with torch.no_grad():
+                    _gt_d = torch.from_numpy(viewpoint.depth).float().to(depth.device)
+                    if _gt_d.dim() == 2:
+                        _gt_d = _gt_d.unsqueeze(0)
+                    _d_diff = (depth.detach() - _gt_d).abs()
+                    _depth_outlier_mask = (_d_diff < 0.5).squeeze(0)  # True=keep
+
+            # Fix-2: apply LR schedule
+            if _lr_sched:
+                _lr_mult = 1.5 if tracking_itr < 8 else 0.7
+                for _pg, _blr in zip(pose_optimizer.param_groups, _base_lrs):
+                    _pg["lr"] = _blr * _lr_mult
+
             loss_tracking = get_loss_tracking(
                 self.config, 
                 image, 
@@ -1106,7 +1140,7 @@ class FrontEnd(mp.Process):
                 opacity, 
                 viewpoint, 
                 rm_dynamic=True, 
-                mask=mask, #not self.dynamic_model
+                mask=_depth_outlier_mask,
                 save_img = False,
             )
 
@@ -1136,6 +1170,10 @@ class FrontEnd(mp.Process):
                 break
 
         self.median_depth = get_median_depth(depth, opacity)
+
+        # Restore pre-erosion motion_mask for downstream segmentation
+        if _erode_track and _pre_erode_mm is not None:
+            viewpoint.motion_mask = _pre_erode_mm
 
         # Phase-1b: restore full-resolution after half-res tracking
         if _half_track:
