@@ -916,14 +916,14 @@ class FrontEnd(mp.Process):
         opt_params.append(
             {
                 "params": [viewpoint.exposure_a],
-                "lr": 0.01,
+                "lr": 0.0 if int(os.environ.get("FLOW4D_LOCK_EXPOSURE", "0")) else 0.01,
                 "name": "exposure_a_{}".format(viewpoint.uid),
             }
         )
         opt_params.append(
             {
                 "params": [viewpoint.exposure_b],
-                "lr": 0.01,
+                "lr": 0.0 if int(os.environ.get("FLOW4D_LOCK_EXPOSURE", "0")) else 0.01,
                 "name": "exposure_b_{}".format(viewpoint.uid),
             }
         )

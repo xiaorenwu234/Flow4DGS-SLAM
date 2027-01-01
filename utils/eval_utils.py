@@ -414,6 +414,9 @@ def eval_rendering(
 
     traj = []
     opacity_list = []
+    # Fix: disable YOLO during eval (motion_mask unused, saves ~1GB VRAM)
+    _saved_yolo = getattr(dataset, 'yolo_model', None)
+    dataset.yolo_model = None
 
     for idx in range(0, end_idx, _eval_stride):
         saved_frame_idx.append(idx)
@@ -622,6 +625,7 @@ def eval_rendering(
         open(os.path.join(psnr_save_dir, "final_result.json"), "w", encoding="utf-8"),
         indent=4,
     )
+    dataset.yolo_model = _saved_yolo  # restore YOLO
     return output
 
 

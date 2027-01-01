@@ -825,9 +825,11 @@ class BackEnd(mp.Process):
                 grad[:n][mask_ref[:n]] = 0
                 return grad
             return _hook
-        for _p in [self.gaussians._xyz, self.gaussians._features_dc,
-                   self.gaussians._opacity, self.gaussians._scaling,
-                   self.gaussians._rotation]:
+        for _p in ([self.gaussians._xyz, self.gaussians._rotation]
+                   if int(os.environ.get("FLOW4D_FREEZE_GEOM_ONLY", "0")) >= 1
+                   else [self.gaussians._xyz, self.gaussians._features_dc,
+                         self.gaussians._opacity, self.gaussians._scaling,
+                         self.gaussians._rotation]):
             if _p.requires_grad:
                 _h = _p.register_hook(_make_hook(self._frozen_mask))
                 self._freeze_hooks.append(_h)
@@ -1299,6 +1301,7 @@ class BackEnd(mp.Process):
                 if _active_tile and _stream:
                     if not hasattr(self, '_roi_boxes'):
                         self._roi_boxes = {}
+                        self._roi_replay_n = {}
                     if vp.uid in self._roi_boxes:
                         _rx, _ry, _rw, _rh = self._roi_boxes[vp.uid]
                         if _rw > 48 and _rh > 48 and (_rw < vp.image_width * 0.8 or _rh < vp.image_height * 0.8):
