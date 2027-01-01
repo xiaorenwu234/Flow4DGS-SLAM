@@ -1301,7 +1301,6 @@ class BackEnd(mp.Process):
                 if _active_tile and _stream:
                     if not hasattr(self, '_roi_boxes'):
                         self._roi_boxes = {}
-                        self._roi_replay_n = {}
                     if vp.uid in self._roi_boxes:
                         _rx, _ry, _rw, _rh = self._roi_boxes[vp.uid]
                         if _rw > 48 and _rh > 48 and (_rw < vp.image_width * 0.8 or _rh < vp.image_height * 0.8):

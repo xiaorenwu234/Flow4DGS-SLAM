@@ -1341,6 +1341,7 @@ class FrontEnd(mp.Process):
                     dynamic=False, dx=dxyz, ds=d_scale, dr=d_rot,
                     mask=(self.gaussians.dygs == False))
                 _post_mask, _, _post_pstat = self._seg_em_mask(viewpoint, rp=_post_rp)
+                viewpoint._flow_back_px = None  # free 2.4MB/frame GPU leak
                 # Apply STATIC_PROOF: only on keyframes when FAST (saves ~40ms/frame)
                 if int(os.environ.get("FLOW4D_STATIC_PROOF", "1")) >= 1:
                     if not _fast or (cur_frame_idx - last_keyframe_idx) >= 5:
@@ -1537,11 +1538,15 @@ class FrontEnd(mp.Process):
             torch.cuda.empty_cache()
 
     def cleanup(self, cur_frame_idx):
+        if int(os.environ.get("FLOW4D_THREAD_BACKEND", "0")) >= 1:
+            return  # thread mode: shared objects, backend still needs images
         self.cameras[cur_frame_idx].clean()
         if cur_frame_idx % 1 == 0:
             torch.cuda.empty_cache()
 
     def offload_stale_bulk(self, cur_frame_idx):
+        if int(os.environ.get("FLOW4D_THREAD_BACKEND", "0")) >= 1:
+            return  # thread mode: backend shares objects, must stay on CUDA
         # grand adaptation (env-gated, FLOW4D_ONLINE_OFFLOAD=1): long BONN seqs
         # (>~500 frames) OOM in the frontend tracking backward because self.cameras
         # retains every keyframe's bulk CUDA tensors (original_image + memoized
@@ -1561,7 +1566,7 @@ class FrontEnd(mp.Process):
         for uid, cam in self.cameras.items():
             if uid >= cur_frame_idx or uid in keep:
                 continue
-            for attr in ("original_image", "flow", "flow_back"):
+            for attr in ("original_image", "flow", "flow_back", "_flow_back_px"):
                 v = getattr(cam, attr, None)
                 if isinstance(v, torch.Tensor) and v.is_cuda:
                     setattr(cam, attr, v.cpu())

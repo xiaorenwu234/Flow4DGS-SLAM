@@ -166,8 +166,15 @@ class SLAM:
                 bg_color = [1, 1, 1]
                 self.background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
 
-                frontend_queue = mp.Queue()
-                backend_queue = mp.Queue()
+                _thread_backend = int(os.environ.get("FLOW4D_THREAD_BACKEND", "0")) >= 1
+                if _thread_backend:
+                    import queue as _queue
+                    import threading as _threading
+                    frontend_queue = _queue.Queue()
+                    backend_queue = _queue.Queue()
+                else:
+                    frontend_queue = mp.Queue()
+                    backend_queue = mp.Queue()
 
                 q_main2vis = mp.Queue() if self.use_gui else FakeQueue()
                 q_vis2main = mp.Queue() if self.use_gui else FakeQueue()
@@ -229,7 +236,10 @@ class SLAM:
                     q_vis2main=q_vis2main,
                 )
 
-                backend_process = mp.Process(target=self.backend.run)
+                if _thread_backend:
+                    backend_process = _threading.Thread(target=self.backend.run, daemon=True)
+                else:
+                    backend_process = mp.Process(target=self.backend.run)
                 if self.use_gui:
                     gui_process = mp.Process(target=slam_gui.run, args=(self.params_gui,))
                     gui_process.start()

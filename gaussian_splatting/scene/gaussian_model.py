@@ -1062,12 +1062,12 @@ class GaussianModel:
             },
             {
                 "params": [self._features_dc],
-                "lr": training_args.feature_lr,
+                "lr": float(os.environ.get("FLOW4D_FEATURE_LR", str(training_args.feature_lr))),
                 "name": "f_dc",
             },
             {
                 "params": [self._features_rest],
-                "lr": training_args.feature_lr / 20.0,
+                "lr": float(os.environ.get("FLOW4D_FEATURE_LR", str(training_args.feature_lr))) / 20.0,
                 "name": "f_rest",
             },
             {
