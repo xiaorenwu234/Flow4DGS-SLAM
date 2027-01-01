@@ -800,6 +800,10 @@ class BackEnd(mp.Process):
         if not hasattr(self, '_frozen_mask'):
             self._frozen_mask = torch.zeros(self.gaussians._xyz.shape[0], dtype=torch.bool, device=self.gaussians._xyz.device)
             self._freeze_hooks = []
+        # A2: read back authoritative mask from GaussianModel (correctly synced after prune/densify)
+        _gm_frozen = getattr(self.gaussians, '_frozen_static_mask', None)
+        if _gm_frozen is not None and _gm_frozen.shape[0] == self.gaussians._xyz.shape[0]:
+            self._frozen_mask = _gm_frozen.clone()
         # Resize if gaussians grew (densification) or shrunk (pruning)
         if self._frozen_mask.shape[0] < _freeze_mask.shape[0]:
             _pad = torch.zeros(_freeze_mask.shape[0] - self._frozen_mask.shape[0], dtype=torch.bool, device=_freeze_mask.device)
@@ -807,8 +811,6 @@ class BackEnd(mp.Process):
         elif self._frozen_mask.shape[0] > _freeze_mask.shape[0]:
             self._frozen_mask = self._frozen_mask[:_freeze_mask.shape[0]]
         _new_freeze = _freeze_mask & ~self._frozen_mask[:_freeze_mask.shape[0]]
-        if int(_new_freeze.sum()) == 0:
-            return
         self._frozen_mask[:_freeze_mask.shape[0]] = self._frozen_mask[:_freeze_mask.shape[0]] | _new_freeze
         # Sync frozen mask to gaussian_model for prune protection
         self.gaussians._frozen_static_mask = self._frozen_mask
@@ -1150,27 +1152,44 @@ class BackEnd(mp.Process):
         # scales with iters, so tight caps may truncate before the static
         # stage -- same truncation class as the existing HARD_CAP_MS gate.
         iters = int(os.environ.get("GT_MAP_ITERS", iters))
-        # Round-7b: pre-map gaussian cap (protect frozen static backbone).
+        # Round-7b: pre-map gaussian cap (split static/dynamic pools).
         _cap = int(os.environ.get("FLOW4D_GAUSSIAN_CAP", "0"))
         if _cap > 0 and self.gaussians.get_xyz.shape[0] > _cap:
             _n = self.gaussians.get_xyz.shape[0]
             _opa = self.gaussians.get_opacity.squeeze()
-            _n_to_prune = _n - _cap
-            _frozen = getattr(self, '_frozen_mask', None)
-            if _frozen is not None and _frozen.shape[0] == _n and _frozen.any():
-                # Protect frozen static: sort with frozen points pushed to end
-                _score = _opa.clone()
-                _score[_frozen] = 999.0
-                _, _idx = _score.sort()
-                _pm = torch.zeros(_n, dtype=torch.bool, device='cuda')
-                _pm[_idx[:_n_to_prune]] = True
-                _pm[_frozen] = False  # hard guarantee: frozen never pruned
-            else:
-                _, _idx = _opa.sort()
-                _pm = torch.zeros(_n, dtype=torch.bool, device='cuda')
-                _pm[_idx[:_n_to_prune]] = True
-            self.gaussians.prune_points(_pm)
-            Log(f"Pre-map cap {_n} -> {self.gaussians.get_xyz.shape[0]}")
+            _dygs = self.gaussians.dygs
+            _n_static = int((~_dygs).sum())
+            _n_dynamic = int(_dygs.sum())
+            # Split cap: 76% static / 24% dynamic
+            _cap_static = int(_cap * 0.76)
+            _cap_dynamic = _cap - _cap_static
+            _pm = torch.zeros(_n, dtype=torch.bool, device='cuda')
+            # Prune dynamic excess within dynamic pool
+            if _n_dynamic > _cap_dynamic:
+                _dyn_idx = torch.nonzero(_dygs, as_tuple=False).squeeze(1)
+                _dyn_opa = _opa[_dyn_idx]
+                _, _sort_idx = _dyn_opa.sort()
+                _n_del = _n_dynamic - _cap_dynamic
+                _pm[_dyn_idx[_sort_idx[:_n_del]]] = True
+            # Prune static excess within static pool (protect frozen)
+            if _n_static > _cap_static:
+                _stat_idx = torch.nonzero(~_dygs, as_tuple=False).squeeze(1)
+                _stat_opa = _opa[_stat_idx].clone()
+                _frozen = getattr(self, '_frozen_mask', None)
+                if _frozen is not None and _frozen.shape[0] == _n:
+                    _stat_opa[_frozen[_stat_idx]] = 999.0
+                _, _sort_idx = _stat_opa.sort()
+                _n_del = _n_static - _cap_static
+                _del_idx = _stat_idx[_sort_idx[:_n_del]]
+                if _frozen is not None and _frozen.shape[0] == _n:
+                    _del_idx = _del_idx[~_frozen[_del_idx]]
+                _pm[_del_idx] = True
+            if _pm.any():
+                self.gaussians.prune_points(_pm)
+                # A2: sync backend _frozen_mask after cap prune
+                if hasattr(self, '_frozen_mask') and self._frozen_mask.shape[0] == _n:
+                    self._frozen_mask = self._frozen_mask[~_pm]
+            Log(f"Pre-map cap {_n} -> {self.gaussians.get_xyz.shape[0]} (stat {_n_static}/{_cap_static}, dyn {_n_dynamic}/{_cap_dynamic})")
         # Step-2 velocity: snapshot offset before optimization for incremental velocity
         _vel_offset_before = None
         if int(os.environ.get("FLOW4D_VELOCITY_MODEL", "0")) >= 1:
@@ -2778,7 +2797,11 @@ class BackEnd(mp.Process):
                 elif data[0] == "micro_map":
                     # Plan B: time-slice micro-mapping (2-3 pure optim iters, no densify)
                     _micro_iters = int(os.environ.get("FLOW4D_MICRO_MAP", "2"))
-                    self._micro_map(iters=_micro_iters)
+                    try:
+                        self._micro_map(iters=_micro_iters)
+                    except torch.cuda.OutOfMemoryError:
+                        torch.cuda.empty_cache()
+                        Log("micro_map OOM skipped, cache cleared")
                     # fire-and-forget: no push_to_frontend (avoids cross-process clone overhead)
                 elif data[0] == "color_refinement":
                     self.color_refinement(dynamic_network=self.dynamic_model)

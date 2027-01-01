@@ -829,8 +829,17 @@ class FrontEnd(mp.Process):
             H, W = depth_tensor.shape
             if int(os.environ.get("FLOW4D_SEG_EM", "2")) >= 1:
                 if _map_pnp_ok and _fast:
-                    # Cut-3: skip pre-refinement EM render (post-correction handles it)
-                    flow_mask = torch.zeros(H, W, dtype=torch.bool, device='cuda')
+                    # Cut-3: skip pre-refinement EM render, but use prev dynamic mask
+                    # to exclude known moving objects from tracking gradients.
+                    if hasattr(prev, 'motion_mask') and prev.motion_mask is not None:
+                        _prev_dyn = ~prev.motion_mask  # True=dynamic in prev
+                        if _prev_dyn.shape[-2:] != (H, W):
+                            _prev_dyn = torch.nn.functional.interpolate(
+                                _prev_dyn.float().unsqueeze(0).unsqueeze(0),
+                                size=(H, W), mode='nearest').squeeze().bool()
+                        flow_mask = _prev_dyn.to('cuda')
+                    else:
+                        flow_mask = torch.zeros(H, W, dtype=torch.bool, device='cuda')
                     results = {'mask_bool': flow_mask,
                                'rigid_flow_out': torch.zeros(2, H, W, device='cuda'),
                                'xi': torch.zeros(6, device='cuda'),

@@ -575,7 +575,8 @@ class GaussianModel:
             # Compute per-point keep probability:
             D = max(1.0, float(downsample_factor))        # safeguard
             keep_prob_non = 1.0 / D
-            keep_prob_mot = min(1.0, 1.0 / self.config["Dataset"]["pcd_downsample_init"])  # motion points less downsampled
+            # A3: align dynamic birth density with static (was 4× denser)
+            keep_prob_mot = min(1.0, 1.0 / (D * 2))  # dynamic slightly denser than static, not 4×
 
             keep_prob = np.where(in_motion_full, keep_prob_mot, keep_prob_non)
 
@@ -1513,6 +1514,10 @@ class GaussianModel:
         self.unique_kfIDs = self.unique_kfIDs[valid_points_mask.cpu()]
         self.dygs = self.dygs[valid_points_mask.cpu()]
         self.n_obs = self.n_obs[valid_points_mask.cpu()]
+        # A2: sync _frozen_static_mask with prune
+        if hasattr(self, '_frozen_static_mask') and self._frozen_static_mask is not None:
+            if self._frozen_static_mask.shape[0] == mask.shape[0]:
+                self._frozen_static_mask = self._frozen_static_mask[valid_points_mask]
         # SE3 mode: resize _delta_xyz to match pruned dygs
         if int(os.environ.get("FLOW4D_SE3_PRIMITIVES", "0")) > 0 and hasattr(self, '_se3_trans'):
             _n_dy_pruned = int(self.dygs.sum())
@@ -1856,6 +1861,10 @@ class GaussianModel:
             self._rot_quat = optimizable_tensors["rot_quat"]
 
         self.dygs = torch.cat((self.dygs, new_dygs))
+        # A2: extend _frozen_static_mask with False for new points
+        if hasattr(self, '_frozen_static_mask') and self._frozen_static_mask is not None:
+            _pad_frozen = torch.zeros(new_dygs.shape[0], dtype=torch.bool, device=self.dygs.device)
+            self._frozen_static_mask = torch.cat([self._frozen_static_mask, _pad_frozen])
         # SE3 mode: keep _delta_xyz sized to current dygs (size reference for get_delta_xyz)
         if int(os.environ.get("FLOW4D_SE3_PRIMITIVES", "0")) > 0 and hasattr(self, '_se3_trans'):
             _n_dy_total = int(self.dygs.sum())
