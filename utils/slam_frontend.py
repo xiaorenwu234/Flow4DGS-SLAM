@@ -284,12 +284,11 @@ class FrontEnd(mp.Process):
             # S2: flow rigid outlier supplement — pixels where NVOFA flow
             # deviates >3px from rigid prediction are also dynamic
             _flow_outlier = torch.zeros_like(_geom_fg)
-            if hasattr(viewpoint, 'flow_back') and viewpoint.flow_back is not None:
-                _fb = viewpoint.flow_back
+            if hasattr(viewpoint, '_flow_back_px') and viewpoint._flow_back_px is not None:
+                _fb = viewpoint._flow_back_px  # [2,H,W] in pixels
                 if _fb.dim() == 3 and _fb.shape[0] == 2:
                     _fb_mag = _fb.norm(dim=0)
-                    # Rigid flow median (static background)
-                    _static_med = _fb_mag[~(dyn > 0.5)].median() if (~(dyn > 0.5)).any() else torch.tensor(0.0)
+                    _static_med = _fb_mag[~(dyn > 0.5)].median() if (~(dyn > 0.5)).any() else torch.tensor(0.0, device=_fb.device)
                     _flow_outlier = (_fb_mag - _static_med).abs() > 3.0
             _opa2 = rp["opacity"].squeeze()
             _new_area = (_opa2 < 0.5)
@@ -859,8 +858,11 @@ class FrontEnd(mp.Process):
         _geom_ok = False
         if _geom_track and cur_frame_idx > 2:
             _geom_ok = self._sensor_geom_init(viewpoint, prev, cur_frame_idx)
+            if _geom_ok:
+                self._geom_R_saved = viewpoint.R.clone()
+                self._geom_T_saved = viewpoint.T.clone()
             # MapPnP: conditional soft fusion,降频 every 5 frames (S3a)
-            _map_pnp_freq = int(os.environ.get("FLOW4D_MAP_PNP_FREQ", "5"))
+            _map_pnp_freq = int(os.environ.get("FLOW4D_MAP_PNP_FREQ", "1"))
             if cur_frame_idx > 20 and int(os.environ.get("FLOW4D_MAP_PNP", "1")) and (cur_frame_idx % _map_pnp_freq == 0):
                 _R_geom = viewpoint.R.clone()
                 _T_geom = viewpoint.T.clone()
@@ -949,6 +951,17 @@ class FrontEnd(mp.Process):
             
             depth_tensor = torch.from_numpy(viewpoint.depth).cuda().squeeze().type(torch.float32)
             H, W = depth_tensor.shape
+            # S2 fix: store flow_back on viewpoint for _seg_em_mask (pixel units)
+            if flow_back is not None:
+                _fb_px = flow_back.clone()
+                if _fb_px.dim() == 3 and _fb_px.shape[-1] == 2:
+                    _fb_px[..., 0] *= W / 2.0
+                    _fb_px[..., 1] *= H / 2.0
+                    viewpoint._flow_back_px = _fb_px.permute(2, 0, 1)  # [2,H,W]
+                else:
+                    viewpoint._flow_back_px = None
+            else:
+                viewpoint._flow_back_px = None
             if int(os.environ.get("FLOW4D_SEG_EM", "2")) >= 1:
                 if _map_pnp_ok and _fast:
                     # Cut-3: skip pre-refinement EM render, but use prev dynamic mask
