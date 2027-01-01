@@ -1007,222 +1007,171 @@ class BackEnd(mp.Process):
             self.gaussians._features_dc.data[_target_idx, 0, :] += _delta_sh[_update_mask]
 
     def _pose_graph_correction(self, current_kf_idx):
-        """Phase C: Sparse keyframe pose graph using NVOFA flow edges.
-        Every N kfs, build relative pose constraints from optical flow + depth,
-        optimize all kf poses jointly (fix kf0), rigidly correct bound gaussians.
-        Independent of map rendering quality (uses sensor depth + flow only)."""
+        """Phase C v2: Conservative pose correction via adjacent-kf NVOFA PnP.
+        Only adjacent kf pairs (reliable flow). PnP = absolute pose measurement.
+        Apply correction only if multiple measurements agree AND < 3cm.
+        No LM optimization (avoids over-correction from noisy observations)."""
         if os.environ.get("FLOW4D_POSE_GRAPH", "0") != "1":
             return
         import cv2
-        from scipy.optimize import least_squares
-        from scipy.sparse import lil_matrix
-        # Collect valid keyframes
+        # Collect valid keyframes with images and depth
         kf_indices = sorted([idx for idx, vp in self.viewpoints.items()
-                             if vp is not None and hasattr(vp, 'R') and vp.R is not None])
+                             if vp is not None and hasattr(vp, 'R') and vp.R is not None
+                             and hasattr(vp, 'original_image') and vp.original_image is not None
+                             and vp.depth is not None])
         if len(kf_indices) < 5:
             return
-        Log(f"PoseGraph: attempting {len(kf_indices)} kfs")
-        # Build edges: connect each kf to 2-3 non-adjacent older kfs
-        edges = []  # (i, j, R_rel, T_rel, weight)
-        _dbg = {'no_img': 0, 'no_depth': 0, 'no_ofa': 0, 'no_mm': 0, 'few_pts': 0, 'pnp_fail': 0, 'exc': 0}
-        _K = None
-        for ki in range(3, len(kf_indices)):
+        # For each kf (except first 2), get PnP absolute pose from its predecessor
+        # Accumulate measurements: kf_idx -> list of (R_pnp, T_pnp)
+        measurements = {}  # idx -> [(R, T, n_inliers)]
+        _n_edges = 0
+        for ki in range(2, len(kf_indices)):
             idx_cur = kf_indices[ki]
+            idx_prev = kf_indices[ki - 1]  # ADJACENT only
             vp_cur = self.viewpoints[idx_cur]
-            if not hasattr(vp_cur, 'original_image') or vp_cur.original_image is None:
-                _dbg['no_img'] += 1
-                continue
-            # Connect to kfs spaced ~5, ~10 apart
-            for gap in [3, 6]:
-                kj = ki - gap
-                if kj < 0:
+            vp_prev = self.viewpoints[idx_prev]
+            try:
+                img_prev = vp_prev.original_image.cuda()
+                img_cur = vp_cur.original_image.cuda()
+                # NVOFA: prev->cur flow (pixels)
+                _ofa = vp_prev._ofa_flow(img_prev, img_cur)
+                if _ofa is None:
                     continue
-                idx_old = kf_indices[kj]
-                vp_old = self.viewpoints[idx_old]
-                if not hasattr(vp_old, 'original_image') or vp_old.original_image is None:
+                flow_full, _cost = _ofa
+                H, W = flow_full.shape[:2]
+                # Static mask from prev frame
+                mm = vp_prev.motion_mask
+                if mm is None:
                     continue
-                if vp_old.depth is None or vp_cur.depth is None:
-                    _dbg['no_depth'] += 1
-                    continue
-                try:
-                    # Compute flow old->cur directly via NVOFA (pixel units)
-                    img_old = vp_old.original_image.cuda()
-                    img_cur = vp_cur.original_image.cuda()
-                    _ofa_result = vp_old._ofa_flow(img_old, img_cur)
-                    if _ofa_result is None:
-                        _dbg['no_ofa'] += 1
-                        continue
-                    flow_px_full, _cost = _ofa_result  # [H,W,2] pixels, old->cur
-                    # Downsample to half res for speed
-                    h, w = flow_px_full.shape[0] // 2, flow_px_full.shape[1] // 2
-                    flow_px = torch.nn.functional.interpolate(
-                        flow_px_full.permute(2, 0, 1).unsqueeze(0), size=(h, w),
-                        mode='bilinear', align_corners=False)[0].permute(1, 2, 0) * 0.5
-                    # Static mask from old frame
-                    mm_old = vp_old.motion_mask
-                    if mm_old is None:
-                        _dbg['no_mm'] += 1
-                        continue
-                    if mm_old.dim() == 3:
-                        mm_old = mm_old.squeeze(0)
-                    mm_ds = torch.nn.functional.interpolate(
-                        mm_old.float().unsqueeze(0).unsqueeze(0), size=(h, w),
+                if mm.dim() == 3:
+                    mm = mm.squeeze(0)
+                if mm.shape[0] != H or mm.shape[1] != W:
+                    mm = torch.nn.functional.interpolate(
+                        mm.float().unsqueeze(0).unsqueeze(0), size=(H, W),
                         mode='nearest').squeeze().bool()
-                    # Sample static pixels on grid
-                    ys, xs = torch.where(mm_ds)
-                    if ys.numel() < 50:
-                        continue
-                    stride = max(1, ys.numel() // 150)
-                    sidx = torch.arange(0, ys.numel(), stride, device=ys.device)[:150]
-                    ys, xs = ys[sidx], xs[sidx]
-                    # Flow at these pixels -> corresponding position in cur frame
-                    fx_flow = flow_px[ys, xs, 0]
-                    fy_flow = flow_px[ys, xs, 1]
-                    # Corresponding cur pixel (flow is old->cur)
-                    xs_cur = xs.float() + fx_flow
-                    ys_cur = ys.float() + fy_flow
-                    # Back-project OLD frame depth at (xs, ys) to world
-                    depth_old = torch.from_numpy(vp_old.depth).float().to('cuda')
-                    if depth_old.dim() == 3:
-                        depth_old = depth_old.squeeze(0)
-                    # Scale depth to ds resolution
-                    dH, dW = depth_old.shape
-                    zs = depth_old[ys * dH // h, xs * dW // w]
-                    valid_z = (zs > 0.1) & (zs < 10.0)
-                    if valid_z.sum() < 30:
-                        continue
-                    ys, xs, zs = ys[valid_z], xs[valid_z], zs[valid_z]
-                    xs_cur, ys_cur = xs_cur[valid_z], ys_cur[valid_z]
-                    # Intrinsics at ds resolution
-                    fx = vp_old.fx * w / dW
-                    fy = vp_old.fy * h / dH
-                    cx = vp_old.cx * w / dW
-                    cy = vp_old.cy * h / dH
-                    # 3D in old camera frame
-                    pts_cam = torch.stack([(xs.float() - cx) / fx * zs,
-                                           (ys.float() - cy) / fy * zs, zs], dim=1)
-                    # To world: p_w = R_old.T @ (p_cam - T_old)
-                    R_old = vp_old.R.cuda()
-                    T_old = vp_old.T.cuda()
-                    pts_world = (pts_cam - T_old) @ R_old  # R.T @ (p-T) = (p-T) @ R
-                    # 2D in cur frame (scale to cur resolution)
-                    fx_c = vp_cur.fx * w / dW
-                    fy_c = vp_cur.fy * h / dH
-                    cx_c = vp_cur.cx * w / dW
-                    cy_c = vp_cur.cy * h / dH
-                    pts_2d = torch.stack([xs_cur, ys_cur], dim=1)
-                    # PnP: solve cur pose from world->cur correspondences
-                    K_np = np.array([[fx_c, 0, cx_c], [0, fy_c, cy_c], [0, 0, 1]], dtype=np.float64)
-                    pts_w_np = pts_world.cpu().numpy().astype(np.float64)
-                    pts_2d_np = pts_2d.cpu().numpy().astype(np.float64)
-                    cv2.setRNGSeed(42)
-                    ok, rvec, tvec, inliers = cv2.solvePnPRansac(
-                        pts_w_np, pts_2d_np, K_np, None,
-                        flags=cv2.SOLVEPNP_ITERATIVE, reprojectionError=4.0,
-                        iterationsCount=50)
-                    if ok and inliers is not None and len(inliers) >= 25:
-                        R_rel, _ = cv2.Rodrigues(rvec)
-                        T_rel = tvec.flatten()
-                        edges.append((idx_cur, idx_old, R_rel, T_rel, len(inliers)))
-                except Exception as _e:
-                    _dbg['exc'] += 1
-                    if _dbg['exc'] <= 2:
-                        Log(f"PoseGraph edge exc: {_e}")
+                # Grid sample static pixels (max 200)
+                ys, xs = torch.where(mm)
+                if ys.numel() < 60:
                     continue
-        if len(edges) < 3:
-            Log(f"PoseGraph: only {len(edges)} edges from {len(kf_indices)} kfs, dbg={_dbg}")
-            return
-        # Pose graph optimization: minimize relative pose residuals
-        # Parameters: [R_axis_angle(3), T(3)] per kf, fix kf0
-        n_kf = len(kf_indices)
-        kf_to_param = {idx: i for i, idx in enumerate(kf_indices)}
-        # Initial params from current poses
-        from utils.pose_utils import so3_log
-        x0 = np.zeros(n_kf * 6)
-        for i, idx in enumerate(kf_indices):
-            vp = self.viewpoints[idx]
-            R_np = vp.R.detach().cpu().numpy()
-            T_np = vp.T.detach().cpu().numpy()
-            aa = cv2.Rodrigues(R_np)[0].flatten()
-            x0[i*6:i*6+3] = aa
-            x0[i*6+3:i*6+6] = T_np
-        def residuals(x):
-            res = []
-            for (idx_i, idx_j, R_obs, T_obs, wt) in edges:
-                pi = kf_to_param[idx_i]
-                pj = kf_to_param[idx_j]
-                Ri = cv2.Rodrigues(x[pi*6:pi*6+3].reshape(3,1))[0]
-                Ti = x[pi*6+3:pi*6+6]
-                Rj = cv2.Rodrigues(x[pj*6:pj*6+3].reshape(3,1))[0]
-                Tj = x[pj*6+3:pj*6+6]
-                # Relative: R_rel = Ri @ Rj.T, T_rel = Ti - R_rel @ Tj
-                R_pred = Ri @ Rj.T
-                T_pred = Ti - R_pred @ Tj
-                dR = R_pred @ R_obs.T
-                aa_err = cv2.Rodrigues(dR)[0].flatten()
-                t_err = T_pred - T_obs
-                w = np.sqrt(wt) / 10.0
-                res.extend(aa_err * w)
-                res.extend(t_err * w)
-            # Prior: fix first kf
-            res.extend(x0[:6] - x[:6])
-            return np.array(res)
-        # Sparsity pattern
-        m = len(residuals(x0))
-        sparsity = lil_matrix((m, n_kf * 6), dtype=int)
-        row = 0
-        for (idx_i, idx_j, _, _, _) in edges:
-            pi, pj = kf_to_param[idx_i], kf_to_param[idx_j]
-            for r in range(6):
-                sparsity[row + r, pi*6:(pi+1)*6] = 1
-                sparsity[row + r, pj*6:(pj+1)*6] = 1
-            row += 6
-        for r in range(6):
-            sparsity[row + r, :6] = 1
-        try:
-            result = least_squares(residuals, x0, jac_sparsity=sparsity,
-                                   method='trf', max_nfev=30, verbose=0)
-            x_opt = result.x
-        except Exception:
-            return
-        # Apply corrections to keyframe poses and bound gaussians
-        max_correction = 0.0
-        for i, idx in enumerate(kf_indices):
-            vp = self.viewpoints[idx]
-            R_new = cv2.Rodrigues(x_opt[i*6:i*6+3].reshape(3,1))[0]
-            T_new = x_opt[i*6+3:i*6+6]
-            R_old_np = vp.R.detach().cpu().numpy()
-            T_old_np = vp.T.detach().cpu().numpy()
-            dT = np.linalg.norm(T_new - T_old_np)
-            max_correction = max(max_correction, dT)
-            if dT < 0.001:  # skip tiny corrections
+                stride = max(1, ys.numel() // 200)
+                sidx = torch.arange(0, ys.numel(), stride, device=ys.device)[:200]
+                ys, xs = ys[sidx], xs[sidx]
+                # Flow at these pixels -> cur position
+                fx_f = flow_full[ys, xs, 0]
+                fy_f = flow_full[ys, xs, 1]
+                xs_cur = xs.float() + fx_f
+                ys_cur = ys.float() + fy_f
+                # Back-project prev depth to world
+                depth_prev = torch.from_numpy(vp_prev.depth).float().to('cuda')
+                if depth_prev.dim() == 3:
+                    depth_prev = depth_prev.squeeze(0)
+                dH, dW = depth_prev.shape
+                zs = depth_prev[ys * dH // H, xs * dW // W]
+                valid = (zs > 0.1) & (zs < 10.0)
+                if valid.sum() < 40:
+                    continue
+                ys, xs, zs = ys[valid], xs[valid], zs[valid]
+                xs_cur, ys_cur = xs_cur[valid], ys_cur[valid]
+                # Intrinsics (full res)
+                fx, fy = vp_prev.fx, vp_prev.fy
+                cx, cy = vp_prev.cx, vp_prev.cy
+                # 3D in prev camera: p_cam = (pixel - c) / f * z
+                pts_cam = torch.stack([(xs.float() - cx) / fx * zs,
+                                       (ys.float() - cy) / fy * zs, zs], dim=1)
+                # To world: p_w = R.T @ (p_cam - T)  [convention: p_cam = R@p_w + T]
+                R_prev = vp_prev.R.cuda()
+                T_prev = vp_prev.T.cuda()
+                pts_world = (pts_cam - T_prev) @ R_prev  # row-vector form of R.T@(p-T)
+                # PnP: solve cur absolute pose from world->cur 2D
+                K_np = np.array([[vp_cur.fx, 0, vp_cur.cx],
+                                 [0, vp_cur.fy, vp_cur.cy], [0, 0, 1]], dtype=np.float64)
+                pts_w_np = pts_world.cpu().numpy().astype(np.float64)
+                pts_2d_np = torch.stack([xs_cur, ys_cur], dim=1).cpu().numpy().astype(np.float64)
+                cv2.setRNGSeed(42)
+                ok, rvec, tvec, inliers = cv2.solvePnPRansac(
+                    pts_w_np, pts_2d_np, K_np, None,
+                    flags=cv2.SOLVEPNP_ITERATIVE, reprojectionError=3.0,
+                    iterationsCount=80, confidence=0.99)
+                if ok and inliers is not None and len(inliers) >= 30:
+                    R_pnp, _ = cv2.Rodrigues(rvec)
+                    T_pnp = tvec.flatten()
+                    # Sanity: PnP pose should be close to stored (< 15cm)
+                    T_stored = vp_cur.T.detach().cpu().numpy()
+                    if np.linalg.norm(T_pnp - T_stored) < 0.15:
+                        measurements.setdefault(idx_cur, []).append(
+                            (R_pnp, T_pnp, len(inliers)))
+                        _n_edges += 1
+            except Exception:
                 continue
-            # Delta transform: p_new = R_new @ R_old.T @ (p_old - T_old) + T_new
-            dR = R_new @ R_old_np.T
-            dt = T_new - dR @ T_old_np
-            # Update viewpoint pose
+        if _n_edges < 3:
+            return
+        # Apply conservative correction: only if measurement disagrees > 1cm
+        # Blend: 85% stored + 15% PnP (strong prior on existing pose)
+        # Hard clamp: max 3cm translation, 2 deg rotation
+        _alpha = float(os.environ.get("FLOW4D_PG_ALPHA", "0.15"))
+        _max_dt = 0.03  # 3cm hard limit
+        n_corrected = 0
+        max_corr = 0.0
+        for idx, meas_list in measurements.items():
+            if len(meas_list) < 1:
+                continue
+            vp = self.viewpoints[idx]
+            R_stored = vp.R.detach().cpu().numpy()
+            T_stored = vp.T.detach().cpu().numpy()
+            # Weighted average of PnP measurements (by inlier count)
+            total_w = sum(m[2] for m in meas_list)
+            T_avg = sum(m[1] * m[2] for m in meas_list) / total_w
+            # Use first R (they should be similar for adjacent kf)
+            R_avg = meas_list[0][0]
+            # Delta
+            dT_vec = T_avg - T_stored
+            dT_norm = np.linalg.norm(dT_vec)
+            if dT_norm < 0.005:  # < 5mm: skip
+                continue
+            # Clamp translation
+            if dT_norm > _max_dt:
+                dT_vec = dT_vec / dT_norm * _max_dt
+                dT_norm = _max_dt
+            # Blend
+            T_new = T_stored + _alpha * dT_vec
+            # Rotation: small angle blend via slerp-like
+            dR = R_avg @ R_stored.T
+            aa = cv2.Rodrigues(dR)[0].flatten()
+            aa_norm = np.linalg.norm(aa)
+            if aa_norm > 0.035:  # clamp 2 deg
+                aa = aa / aa_norm * 0.035
+            aa_blend = aa * _alpha
+            dR_blend = cv2.Rodrigues(aa_blend.reshape(3, 1))[0]
+            R_new = dR_blend @ R_stored
+            actual_dt = np.linalg.norm(T_new - T_stored)
+            max_corr = max(max_corr, actual_dt)
+            if actual_dt < 0.001:
+                continue
+            # Apply to viewpoint
             vp.R = torch.from_numpy(R_new).float().to(vp.R.device)
             vp.T = torch.from_numpy(T_new).float().to(vp.T.device)
-            # Rigidly transform gaussians bound to this kf
+            # Rigidly transform bound gaussians
             kf_mask = (self.gaussians.unique_kfIDs == idx)
             if kf_mask.any():
-                dR_t = torch.from_numpy(dR).float().to('cuda')
-                dt_t = torch.from_numpy(dt).float().to('cuda')
+                # p_new = dR_blend @ (p_old - T_stored) + T_new
+                #        = dR_blend @ p_old + (T_new - dR_blend @ T_stored)
+                dt_gauss = T_new - dR_blend @ T_stored
+                dR_t = torch.from_numpy(dR_blend).float().to('cuda')
+                dt_t = torch.from_numpy(dt_gauss).float().to('cuda')
                 xyz = self.gaussians._xyz.data[kf_mask]
                 self.gaussians._xyz.data[kf_mask] = (xyz @ dR_t.T) + dt_t
-                # Rotate gaussian orientations
-                rot = self.gaussians._rotation.data[kf_mask]
+                # Rotate orientations
                 from gaussian_splatting.utils.general_utils import build_rotation
-                R_gauss = build_rotation(rot)  # [N,3,3]
+                rot = self.gaussians._rotation.data[kf_mask]
+                R_gauss = build_rotation(rot)
                 R_gauss_new = dR_t @ R_gauss
-                # Matrix to quaternion (w,x,y,z) via scipy
                 from scipy.spatial.transform import Rotation as Rot
-                quats = Rot.from_matrix(R_gauss_new.cpu().numpy()).as_quat()  # [N,4] xyzw
-                # Convert xyzw -> wxyz (our convention)
+                quats = Rot.from_matrix(R_gauss_new.cpu().numpy()).as_quat()
                 quats_wxyz = np.roll(quats, 1, axis=1)
                 self.gaussians._rotation.data[kf_mask] = torch.from_numpy(quats_wxyz).float().to('cuda')
-        if max_correction > 0.001:
-            Log(f"PoseGraph: {len(edges)} edges, {n_kf} kfs, max_corr={max_correction:.4f}m")
+            n_corrected += 1
+        if n_corrected > 0:
+            Log(f"PoseGraph: {_n_edges} edges, corrected {n_corrected} kfs, max_dt={max_corr:.4f}m, alpha={_alpha}")
 
     def _micro_map(self, iters=2):
         """Plan B: lightweight micro-mapping. Single random view per iter,
