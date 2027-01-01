@@ -281,11 +281,21 @@ class FrontEnd(mp.Process):
             _render_d = rp["depth"].squeeze()
             _depth_diff = _render_d - gt_d  # positive = sensor closer (foreground)
             _geom_fg = (_depth_diff > 0.05) & valid_d  # sensor >5cm closer
-            # Only keep dynamic where geometric foreground OR unmapped (new area)
+            # S2: flow rigid outlier supplement — pixels where NVOFA flow
+            # deviates >3px from rigid prediction are also dynamic
+            _flow_outlier = torch.zeros_like(_geom_fg)
+            if hasattr(viewpoint, 'flow_back') and viewpoint.flow_back is not None:
+                _fb = viewpoint.flow_back
+                if _fb.dim() == 3 and _fb.shape[0] == 2:
+                    _fb_mag = _fb.norm(dim=0)
+                    # Rigid flow median (static background)
+                    _static_med = _fb_mag[~(dyn > 0.5)].median() if (~(dyn > 0.5)).any() else torch.tensor(0.0)
+                    _flow_outlier = (_fb_mag - _static_med).abs() > 3.0
             _opa2 = rp["opacity"].squeeze()
-            _new_area = (_opa2 < 0.5)  # truly unmapped
-            dyn = dyn * (_geom_fg | _new_area).float()
-            p_stat = torch.where(_geom_fg | _new_area, p_stat, torch.ones_like(p_stat))
+            _new_area = (_opa2 < 0.5)
+            _dyn_cond = _geom_fg | _new_area | _flow_outlier
+            dyn = dyn * _dyn_cond.float()
+            p_stat = torch.where(_dyn_cond, p_stat, torch.ones_like(p_stat))
         return dyn > 0.5, E, p_stat
 
     def _seg_em_iou_update(self, viewpoint):
@@ -849,8 +859,9 @@ class FrontEnd(mp.Process):
         _geom_ok = False
         if _geom_track and cur_frame_idx > 2:
             _geom_ok = self._sensor_geom_init(viewpoint, prev, cur_frame_idx)
-            # MapPnP: conditional soft fusion only if agrees within 3cm
-            if cur_frame_idx > 20 and int(os.environ.get("FLOW4D_MAP_PNP", "1")):
+            # MapPnP: conditional soft fusion,降频 every 5 frames (S3a)
+            _map_pnp_freq = int(os.environ.get("FLOW4D_MAP_PNP_FREQ", "5"))
+            if cur_frame_idx > 20 and int(os.environ.get("FLOW4D_MAP_PNP", "1")) and (cur_frame_idx % _map_pnp_freq == 0):
                 _R_geom = viewpoint.R.clone()
                 _T_geom = viewpoint.T.clone()
                 _map_pnp_ok = self._map_pnp_warm_start(viewpoint, prev, cur_frame_idx)
@@ -1154,6 +1165,9 @@ class FrontEnd(mp.Process):
             n_track = int(os.environ.get("FLOW4D_POSE_ITERS", "40"))
         if int(os.environ.get("FLOW4D_PNP_TRACK", "1")):
             n_track = int(os.environ.get("FLOW4D_PNP_ITERS", "8"))
+        # S3a: when sensor geom init succeeded, fewer photometric steps needed
+        if _geom_ok:
+            n_track = min(n_track, int(os.environ.get("FLOW4D_GEOM_ITERS", "8")))
 
         # Cut-2: early stop + reduced steps (FLOW4D_FAST=1)
         if _fast:

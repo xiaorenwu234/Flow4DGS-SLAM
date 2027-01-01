@@ -1273,8 +1273,13 @@ class BackEnd(mp.Process):
                         _replay_pool.append((kf_uid, ki))
         for _ in range(iters):
             if _stream and _replay_pool:
-                # 1 local (latest) + 1 global replay per iter
-                _choices = [valid_kfs[0], random.choice(_replay_pool)]
+                # S3b: residual-weighted replay sampling (instead of uniform)
+                if not hasattr(self, '_kf_residual'):
+                    self._kf_residual = {}
+                _weights = np.array([self._kf_residual.get(uid, 0.05) for uid, _ in _replay_pool])
+                _weights = _weights / _weights.sum()
+                _pick = np.random.choice(len(_replay_pool), p=_weights)
+                _choices = [valid_kfs[0], _replay_pool[_pick]]
             else:
                 # original: 50% latest kf, 50% random from window
                 if random.random() < 0.5:
@@ -1366,6 +1371,12 @@ class BackEnd(mp.Process):
                 else:
                     loss = l1_loss(_rendered, gt_img)
                 if loss.requires_grad:
+                    # S3b: update per-kf residual EMA for weighted replay
+                    if not hasattr(self, '_kf_residual'):
+                        self._kf_residual = {}
+                    _r_val = float(loss.detach().item())
+                    _old = self._kf_residual.get(frame_idx, _r_val)
+                    self._kf_residual[frame_idx] = 0.7 * _old + 0.3 * _r_val
                     loss.backward()
                     self.gaussians.optimizer.step()
                 # Innovation-A+D: zero-backprop color projection (AFTER grad step)
