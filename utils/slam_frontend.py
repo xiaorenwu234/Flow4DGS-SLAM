@@ -1035,7 +1035,7 @@ class FrontEnd(mp.Process):
                 flow_px = flow_to_pixels(flow_back.permute(2,0,1), H, W, mode='grid')
                 depth_valid = (depth_tensor > 0) & torch.isfinite(depth_tensor)
                 depth_ds, depth_valid_ds, flow_px_ds, Kds = depth_tensor, depth_valid, flow_px, viewpoint.intrinsic.cuda()
-                
+                torch.cuda.empty_cache()
                 xi = fit_twist_weighted(depth_ds, flow_px_ds, Kds, static_inliers_ds, robust=True, iters=30)
 
                 rigid_flow_px = predict_rigid_flow_px(depth_ds, Kds, xi)
