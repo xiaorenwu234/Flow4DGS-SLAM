@@ -695,8 +695,10 @@ class FrontEnd(mp.Process):
             _anchor_mask = (_map_opa > 0.9) & (_cost < 20) & (_map_depth > 0.1)
             _ys, _xs = torch.nonzero(_anchor_mask, as_tuple=True)
             if _ys.numel() < 30:
-                return
-            _idx = torch.randperm(_ys.numel(), device='cuda')[:200]
+                return False
+            # Deterministic grid sampling (anti-bifurcation)
+            _stride = max(1, _ys.numel() // 200)
+            _idx = torch.arange(0, _ys.numel(), _stride, device='cuda')[:200]
             _ay, _ax = _ys[_idx], _xs[_idx]
             # Back-project MAP depth to world (absolute map coordinates)
             _d = _map_depth[_ay, _ax]
@@ -716,10 +718,16 @@ class FrontEnd(mp.Process):
             _pts_world_np = _pts_world[_in_b].cpu().numpy().astype(np.float64)
             _pts_2d_np = _pts_2d_cur[_in_b].cpu().numpy().astype(np.float64)
             _K = np.array([[_fx, 0, _cx], [0, _fy, _cy], [0, 0, 1]], dtype=np.float64)
+            cv2.setRNGSeed(0)
             _ok, _rvec, _tvec, _inliers = cv2.solvePnPRansac(
                 _pts_world_np, _pts_2d_np, _K, None,
                 flags=cv2.SOLVEPNP_ITERATIVE, reprojectionError=3.0, iterationsCount=100)
-            if _ok and _inliers is not None and len(_inliers) >= 15:
+            if _ok and _inliers is not None and len(_inliers) >= 40:
+                # Deterministic refine on inliers only
+                _inl_idx = _inliers.flatten()
+                _ok2, _rvec, _tvec = cv2.solvePnP(
+                    _pts_world_np[_inl_idx], _pts_2d_np[_inl_idx], _K, None,
+                    _rvec, _tvec, useExtrinsicGuess=True, flags=cv2.SOLVEPNP_ITERATIVE)
                 _R_pnp, _ = cv2.Rodrigues(_rvec)
                 viewpoint.R = torch.from_numpy(_R_pnp).float().to(viewpoint.device)
                 viewpoint.T = torch.from_numpy(_tvec.flatten()).float().to(viewpoint.device)
@@ -755,6 +763,9 @@ class FrontEnd(mp.Process):
             if cur_frame_idx > 20 and int(os.environ.get("FLOW4D_MAP_PNP", "1")):
                 # Map-to-Frame: absolute anchoring to global static map
                 _map_pnp_ok = self._map_pnp_warm_start(viewpoint, prev, cur_frame_idx)
+                if _map_pnp_ok:
+                    _R_pnp_saved = viewpoint.R.clone()
+                    _T_pnp_saved = viewpoint.T.clone()
             else:
                 # Frame-to-Frame: bootstrap before map is mature
                 self._pnp_warm_start(viewpoint, prev, cur_frame_idx)
@@ -860,13 +871,13 @@ class FrontEnd(mp.Process):
                 plt.savefig(os.path.join(output_dir, f"tracking_{viewpoint.uid}_resid_heatmap.png"))
 
 
-            if self.flow_cam and not _map_pnp_ok:
+            if self.flow_cam and (not _map_pnp_ok or os.environ.get("FLOW4D_POSE_ARB", "0") == "1"):
 
                 xi = results['xi']                                # [6], on CUDA/float32 already
 
                 depth_valid = (depth_tensor > 0) & torch.isfinite(depth_tensor)
 
-                static_prior = initial_motion_mask.cuda().bool() if 'initial_motion_mask' in locals() else torch.ones_like(depth_valid, dtype=torch.bool)
+                static_prior = prev.motion_mask.cuda().bool() if hasattr(prev, 'motion_mask') and prev.motion_mask is not None else torch.ones_like(depth_valid, dtype=torch.bool)
 
                 static_from_residual = ~results['mask_bool']
                 static_refit_mask = depth_valid & static_prior & static_from_residual  
@@ -925,6 +936,55 @@ class FrontEnd(mp.Process):
 
                 viewpoint.R = T_curr[:3,:3]
                 viewpoint.T = T_curr[:3, 3]
+
+            # Phase-1c: PnP/flow_cam residual arbitration (env-gated)
+            if _map_pnp_ok and os.environ.get("FLOW4D_POSE_ARB", "0") == "1":
+                with torch.no_grad():
+                    _R_fc = viewpoint.R.clone()
+                    _T_fc = viewpoint.T.clone()
+                    # Render from flow_cam pose at 1/4 res
+                    _qW, _qH = viewpoint.image_width//4, viewpoint.image_height//4
+                    from gaussian_splatting.utils.graphics_utils import getProjectionMatrix2
+                    _orig_proj_arb = viewpoint.projection_matrix
+                    _orig_W_arb, _orig_H_arb = viewpoint.image_width, viewpoint.image_height
+                    viewpoint.projection_matrix = getProjectionMatrix2(
+                        0.01, 100.0, viewpoint.cx/4, viewpoint.cy/4,
+                        viewpoint.fx/4, viewpoint.fy/4, _qW, _qH
+                    ).transpose(0,1).to(viewpoint.device)
+                    viewpoint.image_width, viewpoint.image_height = _qW, _qH
+                    _gt_q = torch.nn.functional.interpolate(
+                        viewpoint.original_image.unsqueeze(0), size=(_qH,_qW),
+                        mode='bilinear', align_corners=False).squeeze(0)
+                    _rp_fc = render(viewpoint, self.gaussians, self.pipeline_params,
+                                    self.background, dynamic=False, dx=None, ds=None, dr=None,
+                                    mask=(self.gaussians.dygs==False))
+                    # Only compare on high-confidence static pixels
+                    _arb_mask = (_rp_fc["opacity"].squeeze() > 0.8)
+                    if initial_motion_mask is not None:
+                        _mm_q = torch.nn.functional.interpolate(
+                            initial_motion_mask.float().unsqueeze(0).unsqueeze(0),
+                            size=(_qH,_qW), mode='nearest').squeeze().bool()
+                        _arb_mask = _arb_mask & _mm_q
+                    if _arb_mask.sum() < 50:
+                        _arb_mask = torch.ones(_qH, _qW, dtype=torch.bool, device='cuda')
+                    _diff_fc = (_rp_fc["render"] - _gt_q).abs().mean(dim=0)  # (H,W)
+                    _l1_fc = _diff_fc[_arb_mask].mean().item()
+                    # Render from PnP pose
+                    viewpoint.R = _R_pnp_saved
+                    viewpoint.T = _T_pnp_saved
+                    _rp_pnp = render(viewpoint, self.gaussians, self.pipeline_params,
+                                     self.background, dynamic=False, dx=None, ds=None, dr=None,
+                                     mask=(self.gaussians.dygs==False))
+                    _diff_pnp = (_rp_pnp["render"] - _gt_q).abs().mean(dim=0)
+                    _l1_pnp = _diff_pnp[_arb_mask].mean().item()
+                    # Pick winner
+                    if _l1_fc < _l1_pnp:
+                        viewpoint.R = _R_fc
+                        viewpoint.T = _T_fc
+                    # else: keep PnP pose (already set)
+                    # Restore full-res
+                    viewpoint.projection_matrix = _orig_proj_arb
+                    viewpoint.image_width, viewpoint.image_height = _orig_W_arb, _orig_H_arb
 
 
 

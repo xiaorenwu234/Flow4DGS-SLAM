@@ -1150,16 +1150,27 @@ class BackEnd(mp.Process):
         # scales with iters, so tight caps may truncate before the static
         # stage -- same truncation class as the existing HARD_CAP_MS gate.
         iters = int(os.environ.get("GT_MAP_ITERS", iters))
-        # Round-7b: pre-map gaussian cap to prevent rasterizer overflow.
+        # Round-7b: pre-map gaussian cap (protect frozen static backbone).
         _cap = int(os.environ.get("FLOW4D_GAUSSIAN_CAP", "0"))
         if _cap > 0 and self.gaussians.get_xyz.shape[0] > _cap:
             _n = self.gaussians.get_xyz.shape[0]
             _opa = self.gaussians.get_opacity.squeeze()
-            _, _idx = _opa.sort()
-            _pm = torch.zeros(_n, dtype=torch.bool, device='cuda')
-            _pm[_idx[:_n - _cap]] = True
+            _n_to_prune = _n - _cap
+            _frozen = getattr(self, '_frozen_mask', None)
+            if _frozen is not None and _frozen.shape[0] == _n and _frozen.any():
+                # Protect frozen static: sort with frozen points pushed to end
+                _score = _opa.clone()
+                _score[_frozen] = 999.0
+                _, _idx = _score.sort()
+                _pm = torch.zeros(_n, dtype=torch.bool, device='cuda')
+                _pm[_idx[:_n_to_prune]] = True
+                _pm[_frozen] = False  # hard guarantee: frozen never pruned
+            else:
+                _, _idx = _opa.sort()
+                _pm = torch.zeros(_n, dtype=torch.bool, device='cuda')
+                _pm[_idx[:_n_to_prune]] = True
             self.gaussians.prune_points(_pm)
-            Log(f"Pre-map cap {_n} -> {_cap}")
+            Log(f"Pre-map cap {_n} -> {self.gaussians.get_xyz.shape[0]}")
         # Step-2 velocity: snapshot offset before optimization for incremental velocity
         _vel_offset_before = None
         if int(os.environ.get("FLOW4D_VELOCITY_MODEL", "0")) >= 1:
