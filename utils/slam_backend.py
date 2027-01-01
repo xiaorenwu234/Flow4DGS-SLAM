@@ -1006,158 +1006,205 @@ class BackEnd(mp.Process):
             _target_idx = _vis_idx[_update_mask]
             self.gaussians._features_dc.data[_target_idx, 0, :] += _delta_sh[_update_mask]
 
+    def _pg_cache_features(self, kf_idx):
+        """Extract ORB + local 3D for a keyframe, store on CPU."""
+        import cv2
+        if not hasattr(self, '_pg_feat_cache'):
+            self._pg_feat_cache = {}
+        if kf_idx in self._pg_feat_cache:
+            return
+        vp = self.viewpoints.get(kf_idx)
+        if vp is None or vp.original_image is None or vp.depth is None:
+            return
+        img_np = (vp.original_image.cpu().numpy().transpose(1, 2, 0) * 255).astype(np.uint8)
+        if img_np.ndim == 3 and img_np.shape[2] == 3:
+            gray = cv2.cvtColor(img_np, cv2.COLOR_RGB2GRAY)
+        else:
+            gray = img_np.squeeze()
+        mm = vp.motion_mask
+        mask_np = None
+        if mm is not None:
+            m = mm.cpu().numpy()
+            if m.ndim == 3:
+                m = m.squeeze(0)
+            mask_np = (m * 255).astype(np.uint8)
+        orb = cv2.ORB_create(nfeatures=300, scaleFactor=1.2, nlevels=4)
+        kp, desc = orb.detectAndCompute(gray, mask_np)
+        if desc is None or len(kp) < 20:
+            return
+        depth_np = vp.depth
+        if depth_np.ndim == 3:
+            depth_np = depth_np.squeeze(0)
+        dH, dW = depth_np.shape
+        H, W = gray.shape
+        fx, fy, cx, cy = vp.fx, vp.fy, vp.cx, vp.cy
+        pts3d, valid_kp, valid_desc = [], [], []
+        for i, p in enumerate(kp):
+            u, v = int(p.pt[0]), int(p.pt[1])
+            du, dv = u * dW // W, v * dH // H
+            if 0 <= dv < dH and 0 <= du < dW:
+                z = float(depth_np[dv, du])
+                if 0.1 < z < 10.0:
+                    pts3d.append([(u - cx) / fx * z, (v - cy) / fy * z, z])
+                    valid_kp.append(p)
+                    valid_desc.append(desc[i])
+        if len(pts3d) < 20:
+            return
+        self._pg_feat_cache[kf_idx] = (
+            valid_kp, np.array(valid_desc), np.array(pts3d, dtype=np.float64))
+
     def _pose_graph_correction(self, current_kf_idx):
-        """Phase C v2: Conservative pose correction via adjacent-kf NVOFA PnP.
-        Only adjacent kf pairs (reliable flow). PnP = absolute pose measurement.
-        Apply correction only if multiple measurements agree AND < 3cm.
-        No LM optimization (avoids over-correction from noisy observations)."""
+        """Phase C v3: ORB feature-based relative pose graph.
+        Measurements are pure Frame-to-Frame in LOCAL camera coords (no stored pose).
+        Adjacent + revisit edges (|j-i|>=15). Huber LM. Correct C2W gaussian transform."""
         if os.environ.get("FLOW4D_POSE_GRAPH", "0") != "1":
             return
         import cv2
-        # Collect valid keyframes with images and depth
-        kf_indices = sorted([idx for idx, vp in self.viewpoints.items()
-                             if vp is not None and hasattr(vp, 'R') and vp.R is not None
-                             and hasattr(vp, 'original_image') and vp.original_image is not None
-                             and vp.depth is not None])
+        from scipy.optimize import least_squares
+        from scipy.spatial.transform import Rotation as Rot
+        Log(f"PGv3: called for kf={current_kf_idx}")
+        # --- Step 1: Use cached features ---
+        if not hasattr(self, '_pg_feat_cache'):
+            self._pg_feat_cache = {}
+        if current_kf_idx not in self._pg_feat_cache:
+            self._pg_cache_features(current_kf_idx)
+        if current_kf_idx not in self._pg_feat_cache:
+            return
+        # --- Step 2: Build edges (adjacent + revisit) ---
+        kf_indices = sorted(self._pg_feat_cache.keys())
         if len(kf_indices) < 5:
+            Log(f"PGv3: only {len(kf_indices)} cached kfs, skip")
             return
-        # For each kf (except first 2), get PnP absolute pose from its predecessor
-        # Accumulate measurements: kf_idx -> list of (R_pnp, T_pnp)
-        measurements = {}  # idx -> [(R, T, n_inliers)]
-        _n_edges = 0
-        for ki in range(2, len(kf_indices)):
-            idx_cur = kf_indices[ki]
-            idx_prev = kf_indices[ki - 1]  # ADJACENT only
-            vp_cur = self.viewpoints[idx_cur]
-            vp_prev = self.viewpoints[idx_prev]
-            try:
-                img_prev = vp_prev.original_image.cuda()
-                img_cur = vp_cur.original_image.cuda()
-                # NVOFA: prev->cur flow (pixels)
-                _ofa = vp_prev._ofa_flow(img_prev, img_cur)
-                if _ofa is None:
-                    continue
-                flow_full, _cost = _ofa
-                H, W = flow_full.shape[:2]
-                # Static mask from prev frame
-                mm = vp_prev.motion_mask
-                if mm is None:
-                    continue
-                if mm.dim() == 3:
-                    mm = mm.squeeze(0)
-                if mm.shape[0] != H or mm.shape[1] != W:
-                    mm = torch.nn.functional.interpolate(
-                        mm.float().unsqueeze(0).unsqueeze(0), size=(H, W),
-                        mode='nearest').squeeze().bool()
-                # Grid sample static pixels (max 200)
-                ys, xs = torch.where(mm)
-                if ys.numel() < 60:
-                    continue
-                stride = max(1, ys.numel() // 200)
-                sidx = torch.arange(0, ys.numel(), stride, device=ys.device)[:200]
-                ys, xs = ys[sidx], xs[sidx]
-                # Flow at these pixels -> cur position
-                fx_f = flow_full[ys, xs, 0]
-                fy_f = flow_full[ys, xs, 1]
-                xs_cur = xs.float() + fx_f
-                ys_cur = ys.float() + fy_f
-                # Back-project prev depth to world
-                depth_prev = torch.from_numpy(vp_prev.depth).float().to('cuda')
-                if depth_prev.dim() == 3:
-                    depth_prev = depth_prev.squeeze(0)
-                dH, dW = depth_prev.shape
-                zs = depth_prev[ys * dH // H, xs * dW // W]
-                valid = (zs > 0.1) & (zs < 10.0)
-                if valid.sum() < 40:
-                    continue
-                ys, xs, zs = ys[valid], xs[valid], zs[valid]
-                xs_cur, ys_cur = xs_cur[valid], ys_cur[valid]
-                # Intrinsics (full res)
-                fx, fy = vp_prev.fx, vp_prev.fy
-                cx, cy = vp_prev.cx, vp_prev.cy
-                # 3D in prev camera: p_cam = (pixel - c) / f * z
-                pts_cam = torch.stack([(xs.float() - cx) / fx * zs,
-                                       (ys.float() - cy) / fy * zs, zs], dim=1)
-                # To world: p_w = R.T @ (p_cam - T)  [convention: p_cam = R@p_w + T]
-                R_prev = vp_prev.R.cuda()
-                T_prev = vp_prev.T.cuda()
-                pts_world = (pts_cam - T_prev) @ R_prev  # row-vector form of R.T@(p-T)
-                # PnP: solve cur absolute pose from world->cur 2D
-                K_np = np.array([[vp_cur.fx, 0, vp_cur.cx],
-                                 [0, vp_cur.fy, vp_cur.cy], [0, 0, 1]], dtype=np.float64)
-                pts_w_np = pts_world.cpu().numpy().astype(np.float64)
-                pts_2d_np = torch.stack([xs_cur, ys_cur], dim=1).cpu().numpy().astype(np.float64)
-                cv2.setRNGSeed(42)
-                ok, rvec, tvec, inliers = cv2.solvePnPRansac(
-                    pts_w_np, pts_2d_np, K_np, None,
-                    flags=cv2.SOLVEPNP_ITERATIVE, reprojectionError=3.0,
-                    iterationsCount=80, confidence=0.99)
-                if ok and inliers is not None and len(inliers) >= 30:
-                    R_pnp, _ = cv2.Rodrigues(rvec)
-                    T_pnp = tvec.flatten()
-                    # Sanity: PnP pose should be close to stored (< 15cm)
-                    T_stored = vp_cur.T.detach().cpu().numpy()
-                    if np.linalg.norm(T_pnp - T_stored) < 0.15:
-                        measurements.setdefault(idx_cur, []).append(
-                            (R_pnp, T_pnp, len(inliers)))
-                        _n_edges += 1
-            except Exception:
+        edges = []  # (idx_i, idx_j, R_ij, t_ij, n_inliers)
+        cur_pos = kf_indices.index(current_kf_idx) if current_kf_idx in kf_indices else len(kf_indices) - 1
+        # Match current against: adjacent (pos-1) + revisit (pos-15, pos-30)
+        targets = []
+        if cur_pos >= 1:
+            targets.append(kf_indices[cur_pos - 1])  # adjacent
+        for gap in [15, 30]:
+            if cur_pos >= gap:
+                targets.append(kf_indices[cur_pos - gap])  # revisit
+        bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
+        for idx_j in targets:
+            if idx_j not in self._pg_feat_cache:
                 continue
-        if _n_edges < 3:
+            kp_i, desc_i, pts3d_i = self._pg_feat_cache[current_kf_idx]
+            kp_j, desc_j, pts3d_j = self._pg_feat_cache[idx_j]
+            raw_matches = bf.knnMatch(desc_i, desc_j, k=2)
+            # Lowe's ratio test
+            matches = []
+            for pair in raw_matches:
+                if len(pair) == 2 and pair[0].distance < 0.75 * pair[1].distance:
+                    matches.append(pair[0])
+            if len(matches) < 12:
+                continue
+            matches = sorted(matches, key=lambda m: m.distance)[:80]
+            # 3D-3D correspondences: pts_i (local cam i) <-> pts_j (local cam j)
+            P_i = np.array([pts3d_i[m.queryIdx] for m in matches])
+            P_j = np.array([pts3d_j[m.trainIdx] for m in matches])
+            # Kabsch with RANSAC-like inlier filtering
+            # Find R, t such that P_j ≈ R @ P_i + t
+            best_inliers = 0
+            best_R, best_t = None, None
+            for _ in range(20):  # mini-RANSAC
+                idx_sample = np.random.choice(len(P_i), min(6, len(P_i)), replace=False)
+                Pi_s, Pj_s = P_i[idx_sample], P_j[idx_sample]
+                ci, cj = Pi_s.mean(0), Pj_s.mean(0)
+                Hi = (Pi_s - ci).T @ (Pj_s - cj)
+                U, S, Vt = np.linalg.svd(Hi)
+                d = np.linalg.det(Vt.T @ U.T)
+                D = np.diag([1, 1, d])
+                R_est = Vt.T @ D @ U.T
+                t_est = cj - R_est @ ci
+                # Count inliers (reproj < 3cm)
+                err = np.linalg.norm((R_est @ P_i.T).T + t_est - P_j, axis=1)
+                n_in = int((err < 0.03).sum())
+                if n_in > best_inliers:
+                    best_inliers = n_in
+                    # Refit on inliers
+                    in_mask = err < 0.03
+                    Pi_in, Pj_in = P_i[in_mask], P_j[in_mask]
+                    ci2, cj2 = Pi_in.mean(0), Pj_in.mean(0)
+                    H2 = (Pi_in - ci2).T @ (Pj_in - cj2)
+                    U2, S2, Vt2 = np.linalg.svd(H2)
+                    d2 = np.linalg.det(Vt2.T @ U2.T)
+                    best_R = Vt2.T @ np.diag([1, 1, d2]) @ U2.T
+                    best_t = cj2 - best_R @ ci2
+            if best_inliers >= 12 and best_R is not None:
+                # Sanity: relative translation should be < 2m for adjacent, < 5m for revisit
+                t_norm = np.linalg.norm(best_t)
+                max_t = 2.0 if abs(current_kf_idx - idx_j) < 20 else 5.0
+                if t_norm < max_t:
+                    edges.append((current_kf_idx, idx_j, best_R, best_t, best_inliers))
+        n_adj = sum(1 for e in edges if abs(e[0] - e[1]) < 20)
+        n_rev = len(edges) - n_adj
+        if len(edges) < 2:
+            Log(f"PGv3: only {len(edges)} edges (adj={n_adj}, rev={n_rev}), skip")
             return
-        # Apply conservative correction: only if measurement disagrees > 1cm
-        # Blend: 85% stored + 15% PnP (strong prior on existing pose)
-        # Hard clamp: max 3cm translation, 2 deg rotation
-        _alpha = float(os.environ.get("FLOW4D_PG_ALPHA", "0.15"))
-        _max_dt = 0.03  # 3cm hard limit
+        # --- Step 3: Pose graph LM (Huber) ---
+        # Collect all kfs involved in edges
+        involved = sorted(set([e[0] for e in edges] + [e[1] for e in edges]))
+        n_kf = len(involved)
+        kf_to_i = {idx: i for i, idx in enumerate(involved)}
+        # Init params: [axis_angle(3), T(3)] per kf
+        x0 = np.zeros(n_kf * 6)
+        for i, idx in enumerate(involved):
+            vp = self.viewpoints[idx]
+            x0[i*6:i*6+3] = Rot.from_matrix(vp.R.detach().cpu().numpy()).as_rotvec()
+            x0[i*6+3:i*6+6] = vp.T.detach().cpu().numpy()
+        def residuals(x):
+            res = []
+            for (idx_i, idx_j, R_ij, t_ij, wt) in edges:
+                pi, pj = kf_to_i[idx_i], kf_to_i[idx_j]
+                Ri = Rot.from_rotvec(x[pi*6:pi*6+3]).as_matrix()
+                Ti = x[pi*6+3:pi*6+6]
+                Rj = Rot.from_rotvec(x[pj*6:pj*6+3]).as_matrix()
+                Tj = x[pj*6+3:pj*6+6]
+                # Predicted: T_j = T_ij @ T_i => R_j_pred = R_ij@R_i, T_j_pred = R_ij@T_i + t_ij
+                R_pred = R_ij @ Ri
+                T_pred = R_ij @ Ti + t_ij
+                # Rotation residual: log(R_pred @ Rj.T)
+                e_R = Rot.from_matrix(R_pred @ Rj.T).as_rotvec()
+                e_T = T_pred - Tj
+                w = np.sqrt(wt) / 5.0
+                res.extend(e_R * w)
+                res.extend(e_T * w)
+            # Gauge: fix first kf (strong prior)
+            res.extend((x0[:6] - x[:6]) * 10.0)
+            return np.array(res)
+        try:
+            result = least_squares(residuals, x0, loss='huber', f_scale=0.02,
+                                   method='trf', max_nfev=50, verbose=0)
+            x_opt = result.x
+        except Exception as _lm_e:
+            Log(f"PGv3: LM failed: {_lm_e}")
+            return
+        # --- Step 4: Apply corrections (C2W rigid transform, STATIC only) ---
         n_corrected = 0
         max_corr = 0.0
-        for idx, meas_list in measurements.items():
-            if len(meas_list) < 1:
-                continue
+        for i, idx in enumerate(involved):
             vp = self.viewpoints[idx]
-            R_stored = vp.R.detach().cpu().numpy()
-            T_stored = vp.T.detach().cpu().numpy()
-            # Weighted average of PnP measurements (by inlier count)
-            total_w = sum(m[2] for m in meas_list)
-            T_avg = sum(m[1] * m[2] for m in meas_list) / total_w
-            # Use first R (they should be similar for adjacent kf)
-            R_avg = meas_list[0][0]
-            # Delta
-            dT_vec = T_avg - T_stored
-            dT_norm = np.linalg.norm(dT_vec)
-            if dT_norm < 0.005:  # < 5mm: skip
+            R_old = vp.R.detach().cpu().numpy()
+            T_old = vp.T.detach().cpu().numpy()
+            R_new = Rot.from_rotvec(x_opt[i*6:i*6+3]).as_matrix()
+            T_new = x_opt[i*6+3:i*6+6]
+            dt_norm = np.linalg.norm(T_new - T_old)
+            if dt_norm < 0.002:  # skip < 2mm
                 continue
-            # Clamp translation
-            if dT_norm > _max_dt:
-                dT_vec = dT_vec / dT_norm * _max_dt
-                dT_norm = _max_dt
-            # Blend
-            T_new = T_stored + _alpha * dT_vec
-            # Rotation: small angle blend via slerp-like
-            dR = R_avg @ R_stored.T
-            aa = cv2.Rodrigues(dR)[0].flatten()
-            aa_norm = np.linalg.norm(aa)
-            if aa_norm > 0.035:  # clamp 2 deg
-                aa = aa / aa_norm * 0.035
-            aa_blend = aa * _alpha
-            dR_blend = cv2.Rodrigues(aa_blend.reshape(3, 1))[0]
-            R_new = dR_blend @ R_stored
-            actual_dt = np.linalg.norm(T_new - T_stored)
-            max_corr = max(max_corr, actual_dt)
-            if actual_dt < 0.001:
+            if dt_norm > 0.10:  # reject > 10cm (safety)
                 continue
-            # Apply to viewpoint
+            max_corr = max(max_corr, dt_norm)
+            # Update viewpoint
             vp.R = torch.from_numpy(R_new).float().to(vp.R.device)
             vp.T = torch.from_numpy(T_new).float().to(vp.T.device)
-            # Rigidly transform bound gaussians
-            kf_mask = (self.gaussians.unique_kfIDs == idx)
+            # C2W rigid transform for STATIC gaussians bound to this kf:
+            # p_w_new = R_new.T @ R_old @ p_w_old + R_new.T @ (T_old - T_new)
+            dR_w = R_new.T @ R_old  # world-frame rotation delta
+            dt_w = R_new.T @ (T_old - T_new)  # world-frame translation delta
+            kf_mask = (self.gaussians.unique_kfIDs == idx) & (~self.gaussians.dygs)
             if kf_mask.any():
-                # p_new = dR_blend @ (p_old - T_stored) + T_new
-                #        = dR_blend @ p_old + (T_new - dR_blend @ T_stored)
-                dt_gauss = T_new - dR_blend @ T_stored
-                dR_t = torch.from_numpy(dR_blend).float().to('cuda')
-                dt_t = torch.from_numpy(dt_gauss).float().to('cuda')
+                dR_t = torch.from_numpy(dR_w).float().to('cuda')
+                dt_t = torch.from_numpy(dt_w).float().to('cuda')
                 xyz = self.gaussians._xyz.data[kf_mask]
                 self.gaussians._xyz.data[kf_mask] = (xyz @ dR_t.T) + dt_t
                 # Rotate orientations
@@ -1165,13 +1212,12 @@ class BackEnd(mp.Process):
                 rot = self.gaussians._rotation.data[kf_mask]
                 R_gauss = build_rotation(rot)
                 R_gauss_new = dR_t @ R_gauss
-                from scipy.spatial.transform import Rotation as Rot
-                quats = Rot.from_matrix(R_gauss_new.cpu().numpy()).as_quat()
-                quats_wxyz = np.roll(quats, 1, axis=1)
+                quats = Rot.from_matrix(R_gauss_new.cpu().numpy()).as_quat()  # xyzw
+                quats_wxyz = np.roll(quats, 1, axis=1)  # -> wxyz
                 self.gaussians._rotation.data[kf_mask] = torch.from_numpy(quats_wxyz).float().to('cuda')
             n_corrected += 1
-        if n_corrected > 0:
-            Log(f"PoseGraph: {_n_edges} edges, corrected {n_corrected} kfs, max_dt={max_corr:.4f}m, alpha={_alpha}")
+        Log(f"PoseGraph v3: {len(edges)} edges (adj={n_adj}, rev={n_rev}), "
+            f"corrected {n_corrected}/{n_kf} kfs, max_dt={max_corr:.4f}m")
 
     def _micro_map(self, iters=2):
         """Plan B: lightweight micro-mapping. Single random view per iter,
@@ -3004,16 +3050,21 @@ class BackEnd(mp.Process):
                     dynamic_render = data[6]
 
                     self.viewpoints[cur_frame_idx] = viewpoint
-                    # Phase C: pose graph every N keyframes (unconditional)
+                    # Phase C v3: cache ORB features for EVERY kf, optimize every N
+                    if os.environ.get("FLOW4D_POSE_GRAPH", "0") == "1":
+                        try:
+                            self._pg_cache_features(cur_frame_idx)
+                        except Exception:
+                            pass
                     if not hasattr(self, '_pg_count'):
                         self._pg_count = 0
                     self._pg_count += 1
                     _pg_interval = int(os.environ.get("FLOW4D_PG_INTERVAL", "10"))
-                    if self._pg_count % _pg_interval == 0 and self._pg_count >= 20:
+                    if self._pg_count % _pg_interval == 0 and self._pg_count >= 10:
                         try:
                             self._pose_graph_correction(cur_frame_idx)
                         except Exception as _pg_e:
-                            Log(f"PoseGraph skipped: {_pg_e}")
+                            Log(f"PoseGraph exc: {_pg_e}")
                     # ASYNC_TRACK: ensure viewpoint images on CUDA (mp.Queue may deliver CPU)
                     if int(os.environ.get("FLOW4D_ASYNC_TRACK", "0")):
                         if hasattr(viewpoint, 'original_image') and viewpoint.original_image is not None and not viewpoint.original_image.is_cuda:
@@ -3237,16 +3288,6 @@ class BackEnd(mp.Process):
                         torch.cuda.empty_cache()
                         self.mapping_time.append(mapping_time)
                         self._freeze_converged_static()
-                        # Phase C: sparse pose graph correction every 10 kfs
-                        if not hasattr(self, '_pg_count'):
-                            self._pg_count = 0
-                        self._pg_count += 1
-                        _pg_interval = int(os.environ.get("FLOW4D_PG_INTERVAL", "10"))
-                        if self._pg_count % _pg_interval == 0 and self._pg_count >= 20:
-                            try:
-                                self._pose_graph_correction(self.current_window[0])
-                            except Exception as _pg_e:
-                                Log(f"PoseGraph skipped: {_pg_e}")
                         if not self._graceful_stop:
                             # Plan B: skip redundant prune=True render for RGB-D
                             # (monocular=False does no pruning, only wastes a full fwd+bwd)
