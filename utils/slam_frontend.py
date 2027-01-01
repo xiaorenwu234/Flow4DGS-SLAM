@@ -729,8 +729,12 @@ class FrontEnd(mp.Process):
                     _pts_world_np[_inl_idx], _pts_2d_np[_inl_idx], _K, None,
                     _rvec, _tvec, useExtrinsicGuess=True, flags=cv2.SOLVEPNP_ITERATIVE)
                 _R_pnp, _ = cv2.Rodrigues(_rvec)
+                _T_pnp = torch.from_numpy(_tvec.flatten()).float().to(viewpoint.device)
+                # Jump rejection: if >0.1m from prev, reject PnP
+                if (_T_pnp - prev.T.cuda()).norm().item() > 0.1:
+                    return False
                 viewpoint.R = torch.from_numpy(_R_pnp).float().to(viewpoint.device)
-                viewpoint.T = torch.from_numpy(_tvec.flatten()).float().to(viewpoint.device)
+                viewpoint.T = _T_pnp
                 return True
         except Exception:
             pass  # fallback to frame-to-frame PnP
@@ -960,9 +964,10 @@ class FrontEnd(mp.Process):
                                     mask=(self.gaussians.dygs==False))
                     # Only compare on high-confidence static pixels
                     _arb_mask = (_rp_fc["opacity"].squeeze() > 0.8)
-                    if initial_motion_mask is not None:
+                    _prev_mm = prev.motion_mask if hasattr(prev, 'motion_mask') and prev.motion_mask is not None else None
+                    if _prev_mm is not None:
                         _mm_q = torch.nn.functional.interpolate(
-                            initial_motion_mask.float().unsqueeze(0).unsqueeze(0),
+                            _prev_mm.float().unsqueeze(0).unsqueeze(0),
                             size=(_qH,_qW), mode='nearest').squeeze().bool()
                         _arb_mask = _arb_mask & _mm_q
                     if _arb_mask.sum() < 50:
