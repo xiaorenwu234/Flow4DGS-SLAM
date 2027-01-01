@@ -151,7 +151,7 @@ class SLAM:
                 self.gaussians.init_lr(6.0)
                 
                 #load the YOLO model (skip when EM segmentation handles dynamic detection)
-                if config['yolo'] and int(os.environ.get("FLOW4D_SEG_EM", "2")) < 1:
+                if config['yolo'] and int(os.environ.get("FLOW4D_SEG_EM", "0")) < 1:
                     self.dataset.yolo_model = _Pad32YOLO(YOLO('pretrained/yolov9e-seg.pt'))
                 print("dataset length: ", len(self.dataset))
                 

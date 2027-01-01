@@ -575,8 +575,7 @@ class GaussianModel:
             # Compute per-point keep probability:
             D = max(1.0, float(downsample_factor))        # safeguard
             keep_prob_non = 1.0 / D
-            # A3: align dynamic birth density with static (was 4× denser)
-            keep_prob_mot = min(1.0, 1.0 / (D * 2))  # dynamic slightly denser than static, not 4×
+            keep_prob_mot = min(1.0, 1.0 / self.config["Dataset"]["pcd_downsample_init"])  # motion points less downsampled
 
             keep_prob = np.where(in_motion_full, keep_prob_mot, keep_prob_non)
 

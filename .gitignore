@@ -25,3 +25,6 @@ matplotlib-*/
 
 # OS
 .DS_Store
+datasets/
+rgbd_bonn_synchronous2/
+__pycache__/
