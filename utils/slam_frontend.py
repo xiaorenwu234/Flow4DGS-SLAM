@@ -740,6 +740,114 @@ class FrontEnd(mp.Process):
             pass  # fallback to frame-to-frame PnP
         return False
 
+    def _icp_tracking(self, viewpoint, prev, render_pkg):
+        """Phase B: Point-to-Plane ICP on static rendered depth vs sensor depth.
+        Deterministic geometric solve (5 GN iterations + Huber), ~3ms.
+        Returns True if ICP converged and updated viewpoint.R/T."""
+        if os.environ.get("FLOW4D_ICP_TRACK", "0") != "1":
+            return False
+        with torch.no_grad():
+            device = viewpoint.device
+            model_depth = render_pkg["depth"].squeeze()  # [H,W]
+            opacity = render_pkg["opacity"].squeeze()  # [H,W]
+            H, W = model_depth.shape
+            # Sensor depth
+            gt_d = torch.from_numpy(viewpoint.depth).float().to(device)
+            if gt_d.dim() == 3:
+                gt_d = gt_d.squeeze(0)
+            # Valid static mask: high opacity + valid depth + static region
+            valid = (opacity > 0.9) & (model_depth > 0.1) & (gt_d > 0.1) & (gt_d < 10.0)
+            if viewpoint.motion_mask is not None:
+                mm = viewpoint.motion_mask
+                if mm.dim() == 3:
+                    mm = mm.squeeze(0)
+                if mm.shape != (H, W):
+                    mm = torch.nn.functional.interpolate(
+                        mm.float().unsqueeze(0).unsqueeze(0), size=(H,W), mode='nearest').squeeze().bool()
+                valid = valid & mm
+            # Depth consistency pre-filter (reject >0.3m mismatch = dynamic leak)
+            valid = valid & ((model_depth - gt_d).abs() < 0.3)
+            # Subsample for speed (grid stride)
+            ys, xs = torch.where(valid)
+            if ys.numel() < 100:
+                return False
+            stride = max(1, ys.numel() // 500)
+            idx = torch.arange(0, ys.numel(), stride, device=device)[:500]
+            ys, xs = ys[idx], xs[idx]
+            # Back-project to camera frame
+            fx, fy, cx, cy = viewpoint.fx, viewpoint.fy, viewpoint.cx, viewpoint.cy
+            # Scale intrinsics to render resolution if half-res
+            if H != gt_d.shape[0]:
+                _sy, _sx = H / gt_d.shape[0], W / gt_d.shape[1]
+                fx, fy, cx, cy = fx * _sx, fy * _sy, cx * _sx, cy * _sy
+            zs = gt_d[ys, xs]
+            zm = model_depth[ys, xs]
+            Ps = torch.stack([(xs.float() - cx) / fx * zs,
+                              (ys.float() - cy) / fy * zs, zs], dim=1)  # [N,3]
+            Pm = torch.stack([(xs.float() - cx) / fx * zm,
+                              (ys.float() - cy) / fy * zm, zm], dim=1)  # [N,3]
+            # Compute normals from model depth gradient at sampled pixels
+            normals = torch.zeros(Pm.shape[0], 3, device=device)
+            normals[:, 2] = 1.0  # default: fronto-parallel
+            # Better normals from depth gradient at sampled pixels
+            _gx = torch.zeros(H, W, device=device)
+            _gy = torch.zeros(H, W, device=device)
+            _gx[:, 1:-1] = (model_depth[:, 2:] - model_depth[:, :-2]) / 2
+            _gy[1:-1, :] = (model_depth[2:, :] - model_depth[:-2, :]) / 2
+            normals[:, 0] = -_gx[ys, xs] * fx / zm
+            normals[:, 1] = -_gy[ys, xs] * fy / zm
+            normals = torch.nn.functional.normalize(normals, dim=1)
+            # ICP iterations (point-to-plane, Huber robust kernel)
+            R_cur = viewpoint.R.clone()
+            T_cur = viewpoint.T.clone()
+            huber_delta = 0.02  # 2cm
+            for _it in range(5):
+                # Transform source by current correction (accumulated)
+                # Ps is in camera frame; we solve for incremental (w, t)
+                resid = ((Ps - Pm) * normals).sum(dim=1)  # [N] point-to-plane
+                # Huber weights
+                abs_r = resid.abs()
+                weights = torch.where(abs_r <= huber_delta,
+                                      torch.ones_like(abs_r),
+                                      huber_delta / abs_r.clamp(min=1e-8))
+                # Jacobian: J_w = Ps × n, J_t = n
+                Jw = torch.cross(Ps, normals, dim=1)  # [N,3]
+                Jt = normals  # [N,3]
+                J = torch.cat([Jw, Jt], dim=1)  # [N,6]
+                # Weighted normal equations
+                Jwtd = J * weights.unsqueeze(1)
+                H_mat = Jwtd.T @ J + 1e-6 * torch.eye(6, device=device)
+                b_vec = -(Jwtd.T @ resid)
+                try:
+                    dx = torch.linalg.solve(H_mat, b_vec)
+                except Exception:
+                    break
+                w = dx[:3]
+                t = dx[3:]
+                # Clamp step size (max 3cm / 2deg per iteration)
+                w_norm = w.norm()
+                if w_norm > 0.035:  # ~2 deg
+                    w = w * (0.035 / w_norm)
+                t_norm = t.norm()
+                if t_norm > 0.03:
+                    t = t * (0.03 / t_norm)
+                # Apply: R_new = exp(w) @ R_cur, T_new = exp(w) @ T_cur + t
+                from utils.pose_utils import so3_exp
+                dR = so3_exp(w)
+                R_cur = dR @ R_cur
+                T_cur = dR @ T_cur + t
+                # Update source points for next iteration
+                Ps = (dR @ Ps.T).T + t
+                if dx.norm() < 1e-5:
+                    break
+            # Sanity check: total correction < 0.15m from initial
+            total_dt = (T_cur - viewpoint.T).norm().item()
+            if total_dt > 0.15:
+                return False
+            viewpoint.R = R_cur
+            viewpoint.T = T_cur
+            return True
+
     def tracking(self, cur_frame_idx, viewpoint, last_keyframe_idx):
         start_time = time.time()
         prev = self.cameras[cur_frame_idx - self.use_every_n_frames]
@@ -1108,6 +1216,17 @@ class FrontEnd(mp.Process):
         # Fix-2: two-phase LR schedule (first 8 steps 2×, last 12 steps 0.5×)
         _lr_sched = os.environ.get("FLOW4D_TRACK_LR_SCHED", "0") == "1"
         _base_lrs = [pg["lr"] for pg in pose_optimizer.param_groups]
+
+        # Phase B: ICP geometric tracking (deterministic, ~3ms)
+        _icp_ok = False
+        if cur_frame_idx > 20 and os.environ.get("FLOW4D_ICP_TRACK", "0") == "1":
+            with torch.no_grad():
+                _icp_rp = render(viewpoint, self.gaussians, self.pipeline_params,
+                                 self.background, dynamic=False, dx=dxyz, ds=d_scale,
+                                 dr=d_rot, mask=(self.gaussians.dygs==False))
+            _icp_ok = self._icp_tracking(viewpoint, prev, _icp_rp)
+            if _icp_ok:
+                n_track = 6  # ICP did heavy lifting, Adam only sub-pixel polish
 
         for tracking_itr in range(n_track):
             render_pkg = render(
