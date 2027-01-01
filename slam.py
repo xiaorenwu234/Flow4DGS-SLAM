@@ -440,25 +440,30 @@ class SLAM:
                         for k in _keys:
                             setattr(_cam, k, getattr(_cam, k).cuda())
                     _offloaded = None
-                    # grand: restore YOLO for after_opt eval -- dataset[idx]
-                    # recomputes motion masks with it; leaving it None would
-                    # silently change the eval masks vs before_opt. Reload is
-                    # the same construction as init (result-identical); the
-                    # refinement phase above ran with it released.
-                    if config['yolo'] and getattr(self.dataset, "yolo_model", None) is None:
-                        self.dataset.yolo_model = _Pad32YOLO(YOLO('pretrained/yolov9e-seg.pt'))
-                    rendering_result = eval_rendering(
-                        self.frontend.cameras,
-                        self.gaussians,
-                        self.dataset,
-                        self.save_dir,
-                        self.pipeline_params,
-                        self.background,
-                        kf_indices=kf_indices,
-                        iteration="after_opt",
-                        save_interval=save_interval,
-                        interp_type=self.interp_type,
-                    )
+                    # Skip duplicate eval when REFINE_ITERS=0 (model unchanged)
+                    _refine_iters = int(os.environ.get("FLOW4D_REFINE_ITERS", "1500"))
+                    if _refine_iters > 0:
+                        # grand: restore YOLO for after_opt eval -- dataset[idx]
+                        # recomputes motion masks with it; leaving it None would
+                        # silently change the eval masks vs before_opt. Reload is
+                        # the same construction as init (result-identical); the
+                        # refinement phase above ran with it released.
+                        if config['yolo'] and getattr(self.dataset, "yolo_model", None) is None:
+                            self.dataset.yolo_model = _Pad32YOLO(YOLO('pretrained/yolov9e-seg.pt'))
+                        rendering_result = eval_rendering(
+                            self.frontend.cameras,
+                            self.gaussians,
+                            self.dataset,
+                            self.save_dir,
+                            self.pipeline_params,
+                            self.background,
+                            kf_indices=kf_indices,
+                            iteration="after_opt",
+                            save_interval=save_interval,
+                            interp_type=self.interp_type,
+                        )
+                    else:
+                        Log("REFINE_ITERS=0: reusing before_opt eval (model unchanged)", tag="Eval")
                     metrics_table.add_data(
                         "After",
                         rendering_result["mean_psnr"],

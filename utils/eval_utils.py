@@ -404,7 +404,10 @@ def eval_rendering(
     end_idx = len(frames) - 1 if iteration == "final" or "before_opt" else iteration
     psnr_array, ssim_array, lpips_array = [], [], []
     depth_array = []
-    cal_lpips = LearnedPerceptualImagePatchSimilarity(
+    _fast_eval = os.environ.get("FLOW4D_FAST_EVAL", "0") == "1"
+    _eval_vis = os.environ.get("FLOW4D_EVAL_VIS", "1") == "1"
+    _eval_stride = int(os.environ.get("FLOW4D_EVAL_STRIDE", "1"))
+    cal_lpips = None if _fast_eval else LearnedPerceptualImagePatchSimilarity(
         net_type="alex", normalize=True
     ).to("cuda")
     #print(kf_indices)
@@ -412,7 +415,7 @@ def eval_rendering(
     traj = []
     opacity_list = []
 
-    for idx in range(0, end_idx):
+    for idx in range(0, end_idx, _eval_stride):
         saved_frame_idx.append(idx)
         frame = frames[idx]
         gt_image, gt_depth, _, motion_mask = dataset[idx]
@@ -511,10 +514,10 @@ def eval_rendering(
         )
 
 
-        if iteration == "before_opt":
+        if _eval_vis and iteration == "before_opt":
             if (idx + 1) % save_interval == 0 or idx == 0:
                 vis_render_process(render_pkg, gt_image, gt_depth, idx, save_dir, out_dir="before_opt")
-        elif iteration == "after_opt":
+        elif _eval_vis and iteration == "after_opt":
             if (idx + 1) % save_interval == 0 or idx == 0:
                 vis_render_process(render_pkg, gt_image, gt_depth, idx, save_dir, out_dir="after_opt")
         image = torch.clamp(render_pkg["render"], 0.0, 1.0)
@@ -558,14 +561,7 @@ def eval_rendering(
                 _nkw["depth"] = _rp["depth"].detach().cpu().numpy().squeeze().astype(np.float16)
             np.savez_compressed(os.path.join(_nvs, f"right_{idx:06d}.npz"), **_nkw)
 
-        gt = (gt_image.cpu().numpy().transpose((1, 2, 0)) * 255).astype(np.uint8)
-        pred = (image.detach().cpu().numpy().transpose((1, 2, 0)) * 255).astype(
-            np.uint8
-        )
-        gt = cv2.cvtColor(gt, cv2.COLOR_BGR2RGB)
-        pred = cv2.cvtColor(pred, cv2.COLOR_BGR2RGB)
-        img_pred.append(pred)
-        img_gt.append(gt)
+        # (removed unused img_pred/img_gt cv2.cvtColor copies)
 
         mask = gt_image > 0
         
@@ -576,7 +572,7 @@ def eval_rendering(
 
         psnr_score = psnr((image[mask]).unsqueeze(0), (gt_image[mask]).unsqueeze(0))
         ssim_score = ssim((image).unsqueeze(0), (gt_image).unsqueeze(0))
-        lpips_score = cal_lpips((image).unsqueeze(0), (gt_image).unsqueeze(0))
+        lpips_score = cal_lpips((image).unsqueeze(0), (gt_image).unsqueeze(0)) if cal_lpips is not None else torch.tensor(0.0)
         depth_score = l1_depth.sum() / (valid_depth_mask.sum()+1e-7)
         psnr_array.append(psnr_score.item())
         ssim_array.append(ssim_score.item())
@@ -585,14 +581,14 @@ def eval_rendering(
 
         print(f'Frame.uid: {frame.uid}, PSNR: {psnr_score}, SSIM: {ssim_score}, LPIPS: {lpips_score}, L1_depth: {depth_score}')
         
-        if iteration == "after_opt":
+        if _eval_vis and iteration == "after_opt":
             with torch.no_grad():
                 render_pkg_novel = render(
                     frame, gaussians, pipe, background, dynamic=False, dx=dxyz, ds=d_scale, dr=d_rot, novel=1,
                 )
                 vis_render_process(render_pkg_novel, gt_image, gt_depth, idx, save_dir, out_dir="novel_render")
 
-        else:
+        elif _eval_vis:
             with torch.no_grad():
                 render_pkg_novel = render(
                     frame, gaussians, pipe, background, dynamic=False, dx=dxyz, ds=d_scale, dr=d_rot, novel=1,
