@@ -846,6 +846,7 @@ class FrontEnd(mp.Process):
         _map_pnp_ok = False
         _fast = int(os.environ.get("FLOW4D_FAST", "0")) >= 1
         _geom_track = int(os.environ.get("FLOW4D_GEOM_TRACK", "0")) >= 1
+        _geom_ok = False
         if _geom_track and cur_frame_idx > 2:
             _geom_ok = self._sensor_geom_init(viewpoint, prev, cur_frame_idx)
             # MapPnP: conditional soft fusion only if agrees within 3cm
@@ -861,7 +862,14 @@ class FrontEnd(mp.Process):
                         viewpoint.T = _T_geom
                         _map_pnp_ok = False
                     else:
-                        # Soft fusion: 70% geometric + 30% map
+                        # Soft fusion: 70% geometric + 30% map (R and T consistent)
+                        from scipy.spatial.transform import Rotation as _Rot
+                        _R_map_np = viewpoint.R.detach().cpu().numpy()
+                        _R_geom_np = _R_geom.detach().cpu().numpy()
+                        _dR = _R_map_np @ _R_geom_np.T
+                        _aa = _Rot.from_matrix(_dR).as_rotvec() * 0.3
+                        _R_fused = _Rot.from_rotvec(_aa).as_matrix() @ _R_geom_np
+                        viewpoint.R = torch.from_numpy(_R_fused).float().to(viewpoint.device)
                         viewpoint.T = 0.7 * _T_geom + 0.3 * viewpoint.T
                         _R_pnp_saved = viewpoint.R.clone()
                         _T_pnp_saved = viewpoint.T.clone()

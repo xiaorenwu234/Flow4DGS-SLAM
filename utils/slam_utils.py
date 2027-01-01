@@ -102,6 +102,13 @@ def get_loss_tracking_rgb(config, image, depth, opacity, viewpoint, rm_dynamic=F
 
 
     l1 = opacity * torch.abs(image * rgb_pixel_mask - gt_image * rgb_pixel_mask)
+    # Huber tracking loss (FLOW4D_HUBER_TRACK=1): smooth-L1 beta=0.05
+    if int(os.environ.get("FLOW4D_HUBER_TRACK", "0")) >= 1:
+        _diff = (image - gt_image) * rgb_pixel_mask
+        _beta = 0.05
+        _abs = _diff.abs()
+        _huber = torch.where(_abs < _beta, 0.5 * _diff.pow(2) / _beta, _abs - 0.5 * _beta)
+        l1 = opacity * _huber
     return l1.mean()
 
 
@@ -142,6 +149,14 @@ def get_loss_tracking_rgbd(
         depth_mask = mask.view(*depth.shape) * depth_mask
         
     l1_depth = torch.abs(depth * depth_mask - gt_depth * depth_mask)
+    # Huber depth + depth consistency gate (FLOW4D_HUBER_TRACK=1)
+    if int(os.environ.get("FLOW4D_HUBER_TRACK", "0")) >= 1:
+        _dd = (depth - gt_depth) * depth_mask
+        _beta_d = 0.05
+        _abs_d = _dd.abs()
+        l1_depth = torch.where(_abs_d < _beta_d, 0.5 * _dd.pow(2) / _beta_d, _abs_d - 0.5 * _beta_d)
+        _depth_consist = (_abs_d < 0.25).float()
+        l1_depth = l1_depth * _depth_consist
     
     # print("depth", depth.shape, depth_pixel_mask.shape)
     #VISUALIZATION
