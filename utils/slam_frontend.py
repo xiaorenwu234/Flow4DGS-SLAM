@@ -975,6 +975,48 @@ class FrontEnd(mp.Process):
             n_track = min(n_track, 12)
         _prev_loss = float('inf')
 
+        # Phase-1b: half-resolution tracking proxy (4× faster rasterization)
+        _half_track = os.environ.get("FLOW4D_HALF_TRACK", "0") == "1" and _fast
+        if _half_track:
+            from gaussian_splatting.utils.graphics_utils import getProjectionMatrix2
+            _orig_proj = viewpoint.projection_matrix
+            _orig_W, _orig_H = viewpoint.image_width, viewpoint.image_height
+            _orig_img = viewpoint.original_image
+            _orig_depth = viewpoint.depth
+            _hW, _hH = _orig_W // 2, _orig_H // 2
+            _hfx, _hfy = viewpoint.fx / 2, viewpoint.fy / 2
+            _hcx, _hcy = viewpoint.cx / 2, viewpoint.cy / 2
+            viewpoint.projection_matrix = getProjectionMatrix2(
+                0.01, 100.0, _hcx, _hcy, _hfx, _hfy, _hW, _hH
+            ).transpose(0, 1).to(viewpoint.device)
+            viewpoint.image_width, viewpoint.image_height = _hW, _hH
+            viewpoint.original_image = torch.nn.functional.interpolate(
+                _orig_img.unsqueeze(0), size=(_hH, _hW), mode='bilinear', align_corners=False
+            ).squeeze(0)
+            if _orig_depth is not None:
+                _d_t = torch.from_numpy(_orig_depth).float().unsqueeze(0).unsqueeze(0)
+                viewpoint.depth = torch.nn.functional.interpolate(
+                    _d_t, size=(_hH, _hW), mode='nearest'
+                ).squeeze().numpy()
+            # Downsample masks to half-res
+            _orig_grad_mask = viewpoint.grad_mask
+            _orig_motion_mask = viewpoint.motion_mask
+            if _orig_grad_mask is not None:
+                _gm = _orig_grad_mask.float()
+                if _gm.dim() == 2:
+                    _gm = _gm.unsqueeze(0)
+                viewpoint.grad_mask = torch.nn.functional.interpolate(
+                    _gm.unsqueeze(0), size=(_hH, _hW), mode='nearest'
+                ).squeeze(0).bool()
+            if _orig_motion_mask is not None:
+                _mm = _orig_motion_mask.float()
+                if _mm.dim() == 2:
+                    _mm = _mm.unsqueeze(0)
+                viewpoint.motion_mask = torch.nn.functional.interpolate(
+                    _mm.unsqueeze(0), size=(_hH, _hW), mode='nearest'
+                ).squeeze(0).bool()
+            n_track = 20  # more steps at 4× lower cost
+
         for tracking_itr in range(n_track):
             render_pkg = render(
                 viewpoint, self.gaussians, self.pipeline_params, self.background, dynamic=False, dx=dxyz, ds=d_scale, dr=d_rot, mask=(self.gaussians.dygs==False),)
@@ -1006,10 +1048,12 @@ class FrontEnd(mp.Process):
             if tracking_itr == 0:
                 loss_tracking_init = loss_tracking.item()
 
-            # Cut-2: adaptive early stop when loss converges
-            if _fast and tracking_itr >= 3:
+            # Cut-2: adaptive early stop (gentler for half-res: min 10, 0.5%)
+            _es_min = 10 if _half_track else 3
+            _es_thr = 0.005 if _half_track else 0.01
+            if _fast and tracking_itr >= _es_min:
                 _cur_loss = loss_tracking.item()
-                if abs(_prev_loss - _cur_loss) < 0.01 * _prev_loss:
+                if abs(_prev_loss - _cur_loss) < _es_thr * _prev_loss:
                     break
                 _prev_loss = _cur_loss
 
@@ -1027,6 +1071,15 @@ class FrontEnd(mp.Process):
                 break
 
         self.median_depth = get_median_depth(depth, opacity)
+
+        # Phase-1b: restore full-resolution after half-res tracking
+        if _half_track:
+            viewpoint.projection_matrix = _orig_proj
+            viewpoint.image_width, viewpoint.image_height = _orig_W, _orig_H
+            viewpoint.original_image = _orig_img
+            viewpoint.depth = _orig_depth
+            viewpoint.grad_mask = _orig_grad_mask
+            viewpoint.motion_mask = _orig_motion_mask
 
         # Bug-fix: post-alignment segmentation correction.
         # Re-segment with refined pose to prevent static→dynamic avalanche.
