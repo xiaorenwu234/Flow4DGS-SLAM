@@ -861,6 +861,11 @@ class FrontEnd(mp.Process):
         # Purpose: break the colour<->pose wall (editing map colour must NOT move
         # ATE) so backend can later optimise appearance/multi-view freely.
         _decouple = int(os.environ.get("FLOW4D_FRONTEND_DECOUPLE", "0")) >= 1
+        # Clean single-variable probe: keep GEOM_TRACK + MapPnP localisation but
+        # SKIP the 8-step global-map photometric loop (n_track=0). Isolates the
+        # contribution of the photometric loop alone, unlike _decouple which also
+        # removes MapPnP.
+        _nophoto = int(os.environ.get("FLOW4D_NO_PHOTO_TRACK", "0")) >= 1
         _geom_ok = False
         if _geom_track and cur_frame_idx > 2:
             _geom_ok = self._sensor_geom_init(viewpoint, prev, cur_frame_idx)
@@ -896,7 +901,7 @@ class FrontEnd(mp.Process):
                     viewpoint.R = _R_geom
                     viewpoint.T = _T_geom
         elif int(os.environ.get("FLOW4D_PNP_TRACK", "1")) and cur_frame_idx > 2:
-            if cur_frame_idx > 20 and int(os.environ.get("FLOW4D_MAP_PNP", "1")):
+            if cur_frame_idx > 20 and int(os.environ.get("FLOW4D_MAP_PNP", "1")) and not _decouple:
                 _map_pnp_ok = self._map_pnp_warm_start(viewpoint, prev, cur_frame_idx)
                 if _map_pnp_ok:
                     _R_pnp_saved = viewpoint.R.clone()
@@ -1193,6 +1198,9 @@ class FrontEnd(mp.Process):
             n_track = min(n_track, 12)
         # 选3 decoupled frontend: no global-map photometric refinement.
         if _decouple:
+            n_track = 0
+        # Clean probe: skip photometric loop only, keep MapPnP localisation.
+        if _nophoto:
             n_track = 0
         _prev_loss = float('inf')
 
