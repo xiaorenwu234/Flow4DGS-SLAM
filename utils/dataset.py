@@ -370,14 +370,19 @@ class MonocularDataset(BaseDataset):
         # innovation-2 proxy (FLOW4D_SEG_EM=1): YOLO prior disabled; dynamic
         # segmentation comes from the render-residual soft mask in frontend.
         _seg_em = os.environ.get("FLOW4D_SEG_EM", "0") != "0"
-        if self.yolo_model is not None and not _seg_em:
+        _first_frame_yolo = _seg_em and idx == 0 and self.yolo_model is not None
+        if self.yolo_model is not None and (not _seg_em or _first_frame_yolo):
             results = self.yolo_model.predict(source=image.unsqueeze(0), classes=[0], save=False, stream=False, show=False, verbose=False, device=self.device)
             for result in results:
                 masks = result.masks
                 if masks is not None:
                     for mask in masks.data:
                         mask = mask.to(torch.bool)
-                        combined_mask |= mask 
+                        combined_mask |= mask
+            if _first_frame_yolo and getattr(self, '_yolo_first_only', False):
+                del self.yolo_model
+                self.yolo_model = None
+                torch.cuda.empty_cache()
         if self.yolo_model is not None and self.seg_chair and not _seg_em:
             results = self.yolo_model.predict(source=image.unsqueeze(0), classes=[56], save=False, stream=False, show=False, verbose=False, device=self.device)
             for result in results:

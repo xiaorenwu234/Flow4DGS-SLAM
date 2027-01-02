@@ -1301,6 +1301,30 @@ class BackEnd(mp.Process):
                 if _active_tile and _stream:
                     if not hasattr(self, '_roi_boxes'):
                         self._roi_boxes = {}
+                        self._roi_replay_n = {}
+                    # no_grad ROI refresh every 4 visits (zero backward memory)
+                    _rn = self._roi_replay_n.get(vp.uid, 0)
+                    self._roi_replay_n[vp.uid] = _rn + 1
+                    if vp.uid in self._roi_boxes and (_rn % 4 == 3):
+                        with torch.no_grad():
+                            _rp_full = render(vp, self.gaussians, self.pipeline_params,
+                                              self.background, dynamic=False, dx=dxyz,
+                                              ds=0, dr=0, do=None, dc=None, uid=vp.uid)
+                            _res = (gt_img - _rp_full["render"]).abs().mean(dim=0)
+                            _H, _W = _res.shape
+                            _ts = 16
+                            _th, _tw = _H // _ts, _W // _ts
+                            _tiles = _res[:_th*_ts, :_tw*_ts].reshape(_th, _ts, _tw, _ts).mean(dim=(1,3))
+                            _thresh = _tiles.flatten().quantile(0.7)
+                            _hot = _tiles > _thresh
+                            if _hot.any():
+                                _ys, _xs = torch.nonzero(_hot, as_tuple=True)
+                                _rx = max(0, int(_xs.min()) * _ts - 16)
+                                _ry = max(0, int(_ys.min()) * _ts - 16)
+                                _rw = min(_W - _rx, (int(_xs.max()) + 1) * _ts - int(_xs.min()) * _ts + 32)
+                                _rh = min(_H - _ry, (int(_ys.max()) + 1) * _ts - int(_ys.min()) * _ts + 32)
+                                self._roi_boxes[vp.uid] = (_rx, _ry, _rw, _rh)
+                        del _rp_full
                     if vp.uid in self._roi_boxes:
                         _rx, _ry, _rw, _rh = self._roi_boxes[vp.uid]
                         if _rw > 48 and _rh > 48 and (_rw < vp.image_width * 0.8 or _rh < vp.image_height * 0.8):
@@ -1402,9 +1426,9 @@ class BackEnd(mp.Process):
             _dygs = self.gaussians.dygs
             _n_static = int((~_dygs).sum())
             _n_dynamic = int(_dygs.sum())
-            # Split cap: 76% static / 24% dynamic
-            _cap_static = int(_cap * 0.76)
-            _cap_dynamic = _cap - _cap_static
+            # Elastic cap: dynamic max 24%, unused quota goes to static
+            _cap_dynamic = int(_cap * 0.24)
+            _cap_static = _cap - min(_n_dynamic, _cap_dynamic)
             _pm = torch.zeros(_n, dtype=torch.bool, device='cuda')
             # Prune dynamic excess within dynamic pool
             if _n_dynamic > _cap_dynamic:
