@@ -373,12 +373,20 @@ class MonocularDataset(BaseDataset):
         _first_frame_yolo = _seg_em and idx == 0 and self.yolo_model is not None
         if self.yolo_model is not None and (not _seg_em or _first_frame_yolo):
             results = self.yolo_model.predict(source=image.unsqueeze(0), classes=[0], save=False, stream=False, show=False, verbose=False, device=self.device)
+            _tmp_mask = torch.zeros_like(combined_mask)
             for result in results:
                 masks = result.masks
                 if masks is not None:
                     for mask in masks.data:
                         mask = mask.to(torch.bool)
-                        combined_mask |= mask
+                        _tmp_mask |= mask
+            # First-frame-only: apply mask only if person covers >5% of image
+            # (large close-range person like balloon2; skip small/distant detections)
+            if _first_frame_yolo:
+                if _tmp_mask.float().mean() > 0.05:
+                    combined_mask |= _tmp_mask
+            else:
+                combined_mask |= _tmp_mask
             if _first_frame_yolo and getattr(self, '_yolo_first_only', False):
                 del self.yolo_model
                 self.yolo_model = None
