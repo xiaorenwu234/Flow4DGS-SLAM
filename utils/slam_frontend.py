@@ -541,7 +541,7 @@ class FrontEnd(mp.Process):
         # static proof: consistent in >= 2 keyframes
         return proof_count >= 2.0
 
-    def _tracking_gt(self, viewpoint, prev):
+    def _tracking_gt(self, viewpoint, prev, cur_frame_idx, last_keyframe_idx):
         """grand GT-Pose protocol replacement for tracking(): inject the GT
         pose directly, keep the flow_mask dynamic-motion segmentation (its
         inputs -- images/depth/intrinsic/motion_mask -- do not depend on the
@@ -551,15 +551,19 @@ class FrontEnd(mp.Process):
         No pose_optimizer, no flow_cam twist estimate, no tracking loop."""
         viewpoint.update_RT(viewpoint.R_gt, viewpoint.T_gt)
 
-        # SEG_EM render reuse: one no-grad static render serves both the EM
-        # mask and the tail median_depth/n_touched readout (identical call
-        # form, GT pose fixed) -- removes the extra per-frame render.
+        # SEG_EM render reuse: one no-grad STATIC-ONLY render serves both the EM
+        # mask and the tail median_depth/n_touched readout. Must filter dynamic
+        # gaussians (mask=dygs==False) exactly like tracking()'s _post_rp, else
+        # stale dynamic points smear the static reference -> inflated motion mask
+        # and a collapsed static skeleton (this confounded the GT ceiling probe).
+        _fast = int(os.environ.get("FLOW4D_FAST", "0")) >= 1
         _em_rp = None
         if self.flow_mask and int(os.environ.get("FLOW4D_SEG_EM", "2")) >= 1:
             with torch.no_grad():
                 _em_rp = render(
                     viewpoint, self.gaussians, self.pipeline_params, self.background,
-                    dynamic=False, dx=None, ds=None, dr=None)
+                    dynamic=False, dx=None, ds=None, dr=None,
+                    mask=(self.gaussians.dygs == False))
 
         if self.flow_mask:
             if int(os.environ.get("FLOW4D_FLOW_GATE", "4")) >= 1:
@@ -570,6 +574,20 @@ class FrontEnd(mp.Process):
                     viewpoint.original_image.cuda(), prev.original_image.cuda(),
                     tracking=True)
             depth_tensor = torch.from_numpy(viewpoint.depth).cuda().squeeze().type(torch.float32)
+            # Mirror tracking()'s S2 gate (L1035-1043): store flow_back in pixel
+            # units so _seg_em_mask's residual motion gating matches the official
+            # path; without it the GT path segments on a different condition.
+            _Hf, _Wf = depth_tensor.shape
+            if flow_back is not None:
+                _fb_px = flow_back.clone()
+                if _fb_px.dim() == 3 and _fb_px.shape[-1] == 2:
+                    _fb_px[..., 0] *= _Wf / 2.0
+                    _fb_px[..., 1] *= _Hf / 2.0
+                    viewpoint._flow_back_px = _fb_px.permute(2, 0, 1)  # [2,H,W]
+                else:
+                    viewpoint._flow_back_px = None
+            else:
+                viewpoint._flow_back_px = None
             if int(os.environ.get("FLOW4D_SEG_EM", "2")) >= 1:
                 flow_mask, _E, _pstat = self._seg_em_mask(viewpoint, rp=_em_rp)
             else:
@@ -594,11 +612,12 @@ class FrontEnd(mp.Process):
                     viewpoint, flow_back, _pstat, flow_mask)
 
             # 大改1a: Geometric Static-Proof override (FLOW4D_STATIC_PROOF=1).
-            # Multi-view sensor depth consistency forcibly reclaims static
-            # pixels misclassified as dynamic by 2D residual.
+            # Mirror tracking() FAST: only re-claim static on keyframe-boundary
+            # frames (>=5 since last kf) so the GT path matches the official one.
             if int(os.environ.get("FLOW4D_STATIC_PROOF", "1")) >= 1:
-                _proof = self._static_proof_mask(viewpoint)
-                flow_mask = flow_mask & (~_proof)
+                if not _fast or (cur_frame_idx - last_keyframe_idx) >= 5:
+                    _proof = self._static_proof_mask(viewpoint)
+                    flow_mask = flow_mask & (~_proof)
 
             # Innovation B: Causal Disocclusion Carving.
             # Pixels that were inside prev dynamic silhouette but now have
@@ -625,13 +644,18 @@ class FrontEnd(mp.Process):
             if int(os.environ.get("FLOW4D_SEG_EM", "2")) >= 1:
                 self._seg_em_iou_update(viewpoint)
 
+        # Release the per-frame flow pixel buffer (mirror official cleanup).
+        if self.flow_mask:
+            viewpoint._flow_back_px = None
+
         if _em_rp is not None:
             render_pkg = _em_rp
         else:
             with torch.no_grad():
                 render_pkg = render(
                     viewpoint, self.gaussians, self.pipeline_params, self.background,
-                    dynamic=False, dx=None, ds=None, dr=None)
+                    dynamic=False, dx=None, ds=None, dr=None,
+                    mask=(self.gaussians.dygs == False))
         self.median_depth = get_median_depth(render_pkg["depth"], render_pkg["opacity"])
         return render_pkg
 
@@ -861,7 +885,7 @@ class FrontEnd(mp.Process):
         # inject the GT pose, so the whole HARD_CAP_MS budget goes to backend
         # mapping / dynamic update. flow_mask segmentation is KEPT.
         if os.environ.get("FLOW4D_GT_POSE", "0") == "1":
-            return self._tracking_gt(viewpoint, prev)
+            return self._tracking_gt(viewpoint, prev, cur_frame_idx, last_keyframe_idx)
 
         if int(os.environ.get("FLOW4D_GN_POSE", "0")) >= 1:
             viewpoint.update_RT_vel(self.cameras, cur_frame_idx,
