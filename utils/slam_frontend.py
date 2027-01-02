@@ -855,6 +855,12 @@ class FrontEnd(mp.Process):
         _map_pnp_ok = False
         _fast = int(os.environ.get("FLOW4D_FAST", "0")) >= 1
         _geom_track = int(os.environ.get("FLOW4D_GEOM_TRACK", "0")) >= 1
+        # 选3 R&D: fully decouple pose from global-map appearance (sensor-only).
+        # When ON: skip MapPnP warm-start AND the global-map photometric tracking
+        # loop; pose comes purely from _sensor_geom_init + flow_cam relative SE3.
+        # Purpose: break the colour<->pose wall (editing map colour must NOT move
+        # ATE) so backend can later optimise appearance/multi-view freely.
+        _decouple = int(os.environ.get("FLOW4D_FRONTEND_DECOUPLE", "0")) >= 1
         _geom_ok = False
         if _geom_track and cur_frame_idx > 2:
             _geom_ok = self._sensor_geom_init(viewpoint, prev, cur_frame_idx)
@@ -863,7 +869,7 @@ class FrontEnd(mp.Process):
                 self._geom_T_saved = viewpoint.T.clone()
             # MapPnP: conditional soft fusion,降频 every 5 frames (S3a)
             _map_pnp_freq = int(os.environ.get("FLOW4D_MAP_PNP_FREQ", "1"))
-            if cur_frame_idx > 20 and int(os.environ.get("FLOW4D_MAP_PNP", "1")) and (cur_frame_idx % _map_pnp_freq == 0):
+            if cur_frame_idx > 20 and int(os.environ.get("FLOW4D_MAP_PNP", "1")) and not _decouple and (cur_frame_idx % _map_pnp_freq == 0):
                 _R_geom = viewpoint.R.clone()
                 _T_geom = viewpoint.T.clone()
                 _map_pnp_ok = self._map_pnp_warm_start(viewpoint, prev, cur_frame_idx)
@@ -1185,6 +1191,9 @@ class FrontEnd(mp.Process):
         # Cut-2: early stop + reduced steps (FLOW4D_FAST=1)
         if _fast:
             n_track = min(n_track, 12)
+        # 选3 decoupled frontend: no global-map photometric refinement.
+        if _decouple:
+            n_track = 0
         _prev_loss = float('inf')
 
         # Phase-1b: half-resolution tracking proxy (4× faster rasterization)
@@ -1316,6 +1325,15 @@ class FrontEnd(mp.Process):
             if converged:
                 break
 
+        if n_track == 0:
+            # Decoupled path never entered the render loop; produce one no-grad
+            # render so median_depth / downstream keyframing have valid tensors.
+            with torch.no_grad():
+                _d0 = render(
+                    viewpoint, self.gaussians, self.pipeline_params, self.background,
+                    dynamic=False, dx=dxyz, ds=d_scale, dr=d_rot,
+                    mask=(self.gaussians.dygs == False))
+            depth, opacity = _d0["depth"], _d0["opacity"]
         self.median_depth = get_median_depth(depth, opacity)
 
         # Restore pre-erosion motion_mask for downstream segmentation
