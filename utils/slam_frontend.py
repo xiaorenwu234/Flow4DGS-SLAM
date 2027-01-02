@@ -1227,7 +1227,7 @@ class FrontEnd(mp.Process):
                 viewpoint.motion_mask = torch.nn.functional.interpolate(
                     _mm.unsqueeze(0), size=(_hH, _hW), mode='nearest'
                 ).squeeze(0).bool()
-            n_track = 20  # more steps at 4× lower cost
+            n_track = int(os.environ.get("FLOW4D_HALF_ITERS", "20"))  # more steps at 4x lower cost
 
         # Fix-1: erode static mask (dilate dynamic 3px safety margin)
         _erode_track = os.environ.get("FLOW4D_TRACK_ERODE", "0") == "1"
