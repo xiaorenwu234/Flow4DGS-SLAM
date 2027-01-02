@@ -760,6 +760,19 @@ class FrontEnd(mp.Process):
         except Exception:
             return False
 
+    def _ar_static_frac(self, prev):
+        """Fraction of prev-frame pixels marked static (motion_mask True==static).
+        Signal for the adaptive regime gate (FLOW4D_ADAPT_REGIME)."""
+        mm = getattr(prev, "motion_mask", None)
+        if mm is None or not isinstance(mm, torch.Tensor):
+            return 0.0
+        if mm.dim() == 3:
+            mm = mm.squeeze(0)
+        try:
+            return float(mm.float().mean().item())
+        except Exception:
+            return 0.0
+
     def _map_pnp_warm_start(self, viewpoint, prev, cur_frame_idx):
         """Innovation-1: Map-to-Frame absolute PnP anchoring.
         Render global static map -> NVOFA flow to current frame -> PnP.
@@ -768,6 +781,8 @@ class FrontEnd(mp.Process):
         try:
             from utils.camera_utils import _ofa_session
             _H, _W = prev.image_height, prev.image_width
+            self._pnp_n_inliers = 0
+            self._pnp_anchor_frac = 0.0
             _sess = _ofa_session(_W, _H)
             if _sess is None:
                 return
@@ -787,6 +802,7 @@ class FrontEnd(mp.Process):
             # Anchors: high opacity (converged map) + low flow cost + valid depth
             _anchor_mask = (_map_opa > 0.9) & (_cost < 20) & (_map_depth > 0.1)
             _ys, _xs = torch.nonzero(_anchor_mask, as_tuple=True)
+            self._pnp_anchor_frac = _ys.numel() / float(_H * _W)
             if _ys.numel() < 30:
                 return False
             # Deterministic grid sampling (anti-bifurcation)
@@ -815,6 +831,8 @@ class FrontEnd(mp.Process):
             _ok, _rvec, _tvec, _inliers = cv2.solvePnPRansac(
                 _pts_world_np, _pts_2d_np, _K, None,
                 flags=cv2.SOLVEPNP_ITERATIVE, reprojectionError=3.0, iterationsCount=100)
+            if _inliers is not None:
+                self._pnp_n_inliers = len(_inliers)
             if _ok and _inliers is not None and len(_inliers) >= 40:
                 # Deterministic refine on inliers only
                 _inl_idx = _inliers.flatten()
@@ -866,6 +884,23 @@ class FrontEnd(mp.Process):
         # contribution of the photometric loop alone, unlike _decouple which also
         # removes MapPnP.
         _nophoto = int(os.environ.get("FLOW4D_NO_PHOTO_TRACK", "0")) >= 1
+        # Adaptive pose-source regime gate (option-1). Requires FLOW4D_GEOM_TRACK=1.
+        # Per-frame decision between two PAIRED states (never half-measures):
+        #   Regime S: 100% MapPnP absolute pose + n_track=0 (skip photometric loop
+        #             AND flow_cam) -> best for static / valid-map sequences.
+        #   Regime D: sensor geom fusion + n_track=8 photometric loop (baseline
+        #             GEOM_TRACK behaviour) -> needed for long-dynamic / occlusion,
+        #             breaks the self-confirming drift of absolute anchoring.
+        # Entry to S demands a STRONG CONJUNCTION (static frac + RANSAC inliers +
+        # anchor coverage + sensor<->map agreement) held for _ar_hold consecutive
+        # frames; ANY failing frame drops immediately back to D. Default OFF.
+        _adapt = int(os.environ.get("FLOW4D_ADAPT_REGIME", "0")) >= 1
+        _ar_s_thr = float(os.environ.get("FLOW4D_AR_STATIC_THR", "0.85"))
+        _ar_i_thr = int(os.environ.get("FLOW4D_AR_INL_THR", "100"))
+        _ar_a_thr = float(os.environ.get("FLOW4D_AR_ANCHOR_THR", "0.05"))
+        _ar_dt_thr = float(os.environ.get("FLOW4D_AR_DTMAP_THR", "0.05"))
+        _ar_hold = int(os.environ.get("FLOW4D_AR_HOLD", "30"))
+        _regime_S = False
         _geom_ok = False
         if _geom_track and cur_frame_idx > 2:
             _geom_ok = self._sensor_geom_init(viewpoint, prev, cur_frame_idx)
@@ -879,6 +914,8 @@ class FrontEnd(mp.Process):
                 _T_geom = viewpoint.T.clone()
                 _map_pnp_ok = self._map_pnp_warm_start(viewpoint, prev, cur_frame_idx)
                 if _map_pnp_ok:
+                    _R_pnp_pure = viewpoint.R.clone()
+                    _T_pnp_pure = viewpoint.T.clone()
                     _dt_map = (viewpoint.T - _T_geom).norm().item()
                     if _dt_map > 0.03:
                         # Disagree > 3cm: revert to sensor geometric
@@ -897,9 +934,40 @@ class FrontEnd(mp.Process):
                         viewpoint.T = 0.7 * _T_geom + 0.3 * viewpoint.T
                         _R_pnp_saved = viewpoint.R.clone()
                         _T_pnp_saved = viewpoint.T.clone()
+                    # Adaptive gate AFTER baseline so Regime D stays byte-identical
+                    # to f7bf69d when _adapt is OFF.
+                    if _adapt:
+                        self._ar_streak = getattr(self, "_ar_streak", 0)
+                        self._ar_in_S = getattr(self, "_ar_in_S", False)
+                        _sf = self._ar_static_frac(prev)
+                        _ni = getattr(self, "_pnp_n_inliers", 0)
+                        _af = getattr(self, "_pnp_anchor_frac", 0.0)
+                        _elig = (_sf > _ar_s_thr and _ni >= _ar_i_thr
+                                 and _af >= _ar_a_thr and _dt_map <= _ar_dt_thr)
+                        if _elig:
+                            self._ar_streak += 1
+                        else:
+                            self._ar_streak = 0
+                            self._ar_in_S = False
+                        if self._ar_streak >= _ar_hold:
+                            self._ar_in_S = True
+                        if self._ar_in_S:
+                            # PAIRED Regime S: pure MapPnP absolute + n_track=0;
+                            # _map_pnp_ok stays True so flow_cam is skipped too.
+                            viewpoint.R = _R_pnp_pure
+                            viewpoint.T = _T_pnp_pure
+                            _map_pnp_ok = True
+                            _regime_S = True
+                        if int(os.environ.get("FLOW4D_AR_DEBUG", "0")) >= 1:
+                            print("[AR f%d] sf=%.2f ni=%d af=%.3f dt=%.3f streak=%d S=%d"
+                                  % (cur_frame_idx, _sf, _ni, _af, _dt_map,
+                                     self._ar_streak, int(self._ar_in_S)), flush=True)
                 else:
                     viewpoint.R = _R_geom
                     viewpoint.T = _T_geom
+                    if _adapt:
+                        self._ar_streak = 0
+                        self._ar_in_S = False
         elif int(os.environ.get("FLOW4D_PNP_TRACK", "1")) and cur_frame_idx > 2:
             if cur_frame_idx > 20 and int(os.environ.get("FLOW4D_MAP_PNP", "1")) and not _decouple:
                 _map_pnp_ok = self._map_pnp_warm_start(viewpoint, prev, cur_frame_idx)
@@ -1201,6 +1269,9 @@ class FrontEnd(mp.Process):
             n_track = 0
         # Clean probe: skip photometric loop only, keep MapPnP localisation.
         if _nophoto:
+            n_track = 0
+        # Adaptive gate: Regime S pairs pure-MapPnP pose with n_track=0.
+        if _regime_S:
             n_track = 0
         _prev_loss = float('inf')
 
