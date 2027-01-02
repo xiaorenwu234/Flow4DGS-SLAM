@@ -2011,7 +2011,7 @@ class BackEnd(mp.Process):
 
             scaling = self.gaussians.get_scaling
             isotropic_loss = torch.abs(scaling - scaling.mean(dim=1).view(-1, 1))
-            loss_mapping += 10 * isotropic_loss.mean()
+            loss_mapping += float(os.environ.get("FLOW4D_ISO_W", "10")) * isotropic_loss.mean()
             
             loss_mapping.backward(retain_graph=True)
             
@@ -2395,7 +2395,7 @@ class BackEnd(mp.Process):
             scaling = self.gaussians.get_scaling
             # print('scaling.shape:', scaling.shape)
             isotropic_loss = torch.abs(scaling - scaling.mean(dim=1).view(-1, 1))
-            loss += 10 * isotropic_loss.mean()
+            loss += float(os.environ.get("FLOW4D_ISO_W", "10")) * isotropic_loss.mean()
 
             # print('viewpoint_list:', viewpoint_list)
 
@@ -3531,7 +3531,7 @@ class BackEnd(mp.Process):
 
             scaling = self.gaussians.get_scaling
             isotropic_loss = torch.abs(scaling - scaling.mean(dim=1).view(-1, 1))
-            loss_mapping += 10 * isotropic_loss.mean()
+            loss_mapping += float(os.environ.get("FLOW4D_ISO_W", "10")) * isotropic_loss.mean()
 
             loss_mapping.backward()
             _sanitize_nan_grads(self.gaussians, viewspace_point_tensor_acm)
