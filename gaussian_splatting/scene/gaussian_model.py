@@ -496,6 +496,75 @@ class GaussianModel:
             depth_m = cv2.resize(depth_m, (Wc, Hc), interpolation=cv2.INTER_NEAREST)
             valid_depth_mask = cv2.resize(valid_depth_mask.astype(np.uint8), (Wc, Hc), interpolation=cv2.INTER_NEAREST).astype(bool)
 
+        # ---- GPU vectorized birth (FLOW4D_GPU_BIRTH=1) ----
+        if int(os.environ.get("FLOW4D_GPU_BIRTH", "0")) >= 1:
+            _dev = "cuda"
+            _d_t = torch.from_numpy(depth_m.astype(np.float32)).to(_dev)  # [H,W]
+            _valid = torch.from_numpy(valid_depth_mask).to(_dev)
+            _trunc = float(self.config["Dataset"].get("depth_trunc", 1e6))
+            _valid = _valid & (_d_t < _trunc)
+            _H, _W = _d_t.shape
+            _vv, _uu = torch.meshgrid(torch.arange(_H, device=_dev), torch.arange(_W, device=_dev), indexing='ij')
+            _fx, _fy, _cx, _cy = float(cam.fx), float(cam.fy), float(cam.cx), float(cam.cy)
+            _z = _d_t[_valid]
+            _x = (_uu[_valid].float() - _cx) / _fx * _z
+            _y = (_vv[_valid].float() - _cy) / _fy * _z
+            _pts_cam = torch.stack([_x, _y, _z], dim=-1)  # [N,3]
+            # W2C: p_cam = R @ p_w + T  =>  p_w = R.T @ (p_cam - T)
+            _R = cam.R if isinstance(cam.R, torch.Tensor) else torch.from_numpy(np.asarray(cam.R)).float()
+            _T = cam.T if isinstance(cam.T, torch.Tensor) else torch.from_numpy(np.asarray(cam.T)).float()
+            _R = _R.to(_dev).float()
+            _T = _T.to(_dev).float()
+            _pts_w = (_pts_cam - _T) @ _R  # R.T via right-multiply
+            # RGB
+            _rgb_t = torch.from_numpy(rgb_np.astype(np.float32) / 255.0).to(_dev)  # [H,W,3]
+            _cols = _rgb_t[_valid]  # [N,3]
+            _N = _pts_w.shape[0]
+            # Downsample
+            _D = max(1.0, float(downsample_factor))
+            if new_mask is None:
+                _keep_n = max(1, int(_N / _D))
+                _perm = torch.randperm(_N, device=_dev)[:_keep_n]
+                new_xyz = _pts_w[_perm].cpu().numpy()
+                new_rgb = _cols[_perm].cpu().numpy()
+            else:
+                # Stratified: motion points less downsampled
+                _nm = new_mask.to(_dev) if isinstance(new_mask, torch.Tensor) else torch.from_numpy(np.asarray(new_mask)).to(_dev)
+                if _nm.dtype.is_floating_point:
+                    _nm = _nm > 0.5
+                _in_mot = _nm[_valid]  # [N]
+                _keep_prob = torch.where(_in_mot, min(1.0, 1.0 / float(self.config["Dataset"]["pcd_downsample_init"])), 1.0 / _D)
+                _keep = torch.rand(_N, device=_dev) < _keep_prob
+                if not _keep.any() and _N > 0:
+                    _keep[torch.randint(_N, (1,), device=_dev)] = True
+                new_xyz = _pts_w[_keep].cpu().numpy()
+                new_rgb = _cols[_keep].cpu().numpy()
+            # Skip Open3D path
+            pcd = BasicPointCloud(points=new_xyz, colors=new_rgb, normals=np.zeros((new_xyz.shape[0], 3)))
+            self.ply_input = pcd
+            # motion_mask_points for stratified case
+            if new_mask is not None and new_xyz.shape[0] > 0:
+                motion_mask_points = _in_mot[_keep]
+            else:
+                motion_mask_points = torch.zeros(new_xyz.shape[0], dtype=torch.bool, device=_dev)
+            # Jump to features section (skip Open3D + re-projection)
+            if new_xyz.shape[0] == 0:
+                _e = torch.zeros((0, 3), device="cuda")
+                return (_e, torch.zeros((0, 3, (self.max_sh_degree + 1) ** 2), device="cuda"),
+                        torch.zeros((0, 3), device="cuda"), torch.zeros((0, 4), device="cuda"),
+                        torch.zeros((0, 1), device="cuda"), torch.zeros((0,), dtype=torch.bool, device="cuda"))
+            fused_point_cloud = torch.from_numpy(new_xyz).float().cuda()
+            fused_color = RGB2SH(torch.from_numpy(new_rgb).float().cuda())
+            features = torch.zeros((fused_color.shape[0], 3, (self.max_sh_degree + 1) ** 2)).float().cuda()
+            features[:, :3, 0] = fused_color
+            features[:, 3:, 1:] = 0.0
+            dist2 = torch.clamp_min(distCUDA2(fused_point_cloud), 0.0000001)
+            scales = torch.log(torch.sqrt(dist2))[..., None].repeat(1, 3)
+            rots = torch.zeros((fused_point_cloud.shape[0], 4), device=_dev)
+            rots[:, 0] = 1
+            opacities = inverse_sigmoid(0.5 * torch.ones((fused_point_cloud.shape[0], 1), dtype=torch.float, device=_dev))
+            return fused_point_cloud, features, scales, rots, opacities, motion_mask_points
+
         depth_o3d_m = o3d.geometry.Image(depth_m.astype(np.float32))
 
         rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
