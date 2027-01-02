@@ -279,10 +279,11 @@ class GaussianModel:
 
         multiplier = torch.ones_like(self._opacity)
         if self.dygs.sum() > 0:
-            _act = activation * (t_hat>=self._tstart).float()
-            # Partition-of-unity floor: dynamic gaussians never fully vanish
+            # Partition-of-unity floor BEFORE birth gate (fix: clamp after gate
+            # leaked 30% opacity to all pre-birth frames)
             if int(os.environ.get("FLOW4D_GMM_NYQUIST", "1")) >= 1:
-                _act = _act.clamp(min=0.3)
+                activation = activation.clamp(min=0.3)
+            _act = activation * (t_hat>=self._tstart).float()
             multiplier[self.dygs] = _act
 
         return self.get_opacity * multiplier
